@@ -299,7 +299,12 @@ fn subsidy(v: &Value, today: NaiveDate) -> Result<CaseFile, FormError> {
 fn permit(v: &Value, today: NaiveDate) -> Result<CaseFile, FormError> {
     let applicant = person(v, "applicant", "신고인", today)?;
     let business = required_text(v, "business_name", "상호", 40)?;
-    let kind = choice(v, "business_type", "업종", &["일반음식점", "휴게음식점", "제과점", "기타"])?;
+    let kind = choice(
+        v,
+        "business_type",
+        "업종 · 구분",
+        &["일반음식점", "휴게음식점", "제과점", "교외체험학습", "공결 · 병결", "봉사활동", "입원 · 통원", "제조 · 공급", "용역 · 컨설팅", "기타"],
+    )?;
     let address = required_text(v, "address", "영업장 주소", 80)?;
     let area = number(v, "area_m2", "면적 (㎡)", true)?;
     let lines = vec![
@@ -318,7 +323,12 @@ fn cert(v: &Value, today: NaiveDate) -> Result<CaseFile, FormError> {
     let principal = person(v, "principal", "위임자", today)?;
     let agent = person(v, "applicant", "대리인", today)?;
     let relation = choice(v, "relation", "위임자와의 관계", &["배우자", "자녀", "부모", "형제자매", "기타"])?;
-    let document = choice(v, "document", "발급 종류", &["인감증명서", "기타 증명서"])?;
+    let document = choice(
+        v,
+        "document",
+        "발급 종류",
+        &["인감증명서", "성적증명서", "생활기록부", "진단서 · 의무기록", "법인인감증명서", "기타 증명서"],
+    )?;
     let purpose = required_text(v, "purpose", "용도", 40)?;
     let poa = date(v, "poa_date", "위임장 작성일", today)?;
     let lines = vec![

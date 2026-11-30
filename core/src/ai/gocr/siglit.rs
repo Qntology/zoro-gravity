@@ -1,0 +1,477 @@
+//! GLM-SigLiT 헤드: 동결된 GravityOCR-KO CogViT 14×14 패치 특징 (`post_layernorm`, 1024차원)과
+//! 공유 토큰 임베딩(`token_embd.weight`, 1536차원)을 같은 L2 정규화 검색 공간(`dim=256`)으로 투영합니다.
+//!
+//! - 비전: 2D 정규화 좌표 보강 + Shared Dense MAP Head (전역 풀링 벡터와 패치별 위치 벡터를 동일 `v_proj -> out_proj -> MLP` 로 공유)
+//! - 텍스트: 양방향 1D-Conv(k=3) + Attention Pooling + 선형 투영 (별도 텍스트 인코더 타워 없음)
+//! - 손실: 다중 양성 Pairwise Sigmoid Loss (`logit_scale`, `logit_bias`)
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use candle_core::{DType, Device, Tensor};
+use candle_nn::ops::softmax_last_dim;
+
+use crate::ai::attention::{full_attention, layer_norm, ATTN_QUERY_CHUNK};
+use crate::ai::siglip2::PatchGrid;
+
+/// 모델 폴더(`models/gocr/`) 안의 GLM-SigLiT 헤드 가중치 파일 이름
+pub const SIGLIT_HEAD_FILE: &str = "siglit_head.safetensors";
+/// 페이지 스캔 기본 패치 상한 (14×14 격자, 2×2 병합 배수)
+pub const DEFAULT_SCAN_PATCHES: usize = 384;
+/// 심볼 크롭 스캔 패치 상한
+pub const SYMBOL_SCAN_PATCHES: usize = 64;
+
+const LN_EPS: f64 = 1e-6;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SiglitConfig {
+    pub in_dim: usize,
+    pub text_in_dim: usize,
+    pub dim: usize,
+    pub num_heads: usize,
+    pub mlp_dim: usize,
+    pub default_max_patches: usize,
+    pub use_pos_2d: bool,
+}
+
+impl Default for SiglitConfig {
+    fn default() -> Self {
+        Self {
+            in_dim: 1024,
+            text_in_dim: 1536,
+            dim: 256,
+            num_heads: 8,
+            mlp_dim: 512,
+            default_max_patches: DEFAULT_SCAN_PATCHES,
+            use_pos_2d: true,
+        }
+    }
+}
+
+pub struct SiglitHead {
+    cfg: SiglitConfig,
+    // Vision 2D normalized coordinate injection
+    pos_proj_w_t: Tensor,
+    pos_proj_b: Tensor,
+    pos_scale: Tensor,
+    // Vision input norm + projection
+    in_norm_w: Tensor,
+    in_norm_b: Tensor,
+    in_proj_w_t: Tensor,
+    in_proj_b: Tensor,
+    // Shared Dense MAP Head
+    map_probe: Tensor,
+    map_q_w_t: Tensor,
+    map_q_b: Tensor,
+    map_k_w_t: Tensor,
+    map_k_b: Tensor,
+    map_v_w_t: Tensor,
+    map_v_b: Tensor,
+    map_out_w_t: Tensor,
+    map_out_b: Tensor,
+    map_ln_w: Tensor,
+    map_ln_b: Tensor,
+    map_fc1_w_t: Tensor,
+    map_fc1_b: Tensor,
+    map_fc2_w_t: Tensor,
+    map_fc2_b: Tensor,
+    // Shared-embedding lightweight text head
+    text_in_w_t: Tensor,
+    text_in_b: Tensor,
+    text_conv_w: Tensor,
+    text_conv_b: Tensor,
+    text_norm_w: Tensor,
+    text_norm_b: Tensor,
+    text_pool_w_t: Tensor,
+    text_pool_b: Tensor,
+    text_out_w_t: Tensor,
+    text_out_b: Tensor,
+    // Pairwise Sigmoid calibration
+    logit_scale: f32,
+    logit_bias: f32,
+}
+
+fn read_safetensors_metadata(path: &Path) -> Result<HashMap<String, String>> {
+    let mut f = File::open(path).with_context(|| format!("siglit 헤드를 열 수 없습니다: {}", path.display()))?;
+    let mut len_buf = [0u8; 8];
+    f.read_exact(&mut len_buf)?;
+    let header_len = u64::from_le_bytes(len_buf) as usize;
+    if header_len == 0 || header_len > 16 * 1024 * 1024 {
+        bail!("safetensors 머리말 크기가 비정상입니다: {header_len}");
+    }
+    let mut hdr = vec![0u8; header_len];
+    f.read_exact(&mut hdr)?;
+    let parsed: serde_json::Value = serde_json::from_slice(&hdr)?;
+    let mut out = HashMap::new();
+    if let Some(obj) = parsed.get("__metadata__").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn check_dims(t: &Tensor, name: &str, expected: &[usize]) -> Result<()> {
+    if t.dims() != expected {
+        bail!("{name} 모양이 {:?} 여야 하는데 {:?} 입니다", expected, t.dims());
+    }
+    Ok(())
+}
+
+fn l2_normalize(v: &mut [f32]) {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 1e-8 {
+        let inv = 1.0 / norm;
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+}
+
+impl SiglitHead {
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let meta = read_safetensors_metadata(path)?;
+        let tensors = candle_core::safetensors::load(path, &Device::Cpu)
+            .with_context(|| format!("siglit 헤드를 읽을 수 없습니다: {}", path.display()))?;
+        let mut cfg = SiglitConfig::default();
+        if let Some(t) = tensors.get("vision.in_proj.weight") {
+            let dims = t.dims();
+            if dims.len() == 2 {
+                cfg.dim = dims[0];
+                cfg.in_dim = dims[1];
+            }
+        }
+        if let Some(t) = tensors.get("text.in_proj.weight") {
+            let dims = t.dims();
+            if dims.len() == 2 {
+                cfg.text_in_dim = dims[1];
+            }
+        }
+        if let Some(t) = tensors.get("vision.map.mlp.fc1.weight") {
+            let dims = t.dims();
+            if dims.len() == 2 {
+                cfg.mlp_dim = dims[0];
+            }
+        }
+        let parse_usize = |k: &str, dst: &mut usize| {
+            if let Some(v) = meta.get(k).and_then(|s| s.parse::<usize>().ok()) {
+                *dst = v;
+            }
+        };
+        parse_usize("in_dim", &mut cfg.in_dim);
+        parse_usize("text_in_dim", &mut cfg.text_in_dim);
+        parse_usize("dim", &mut cfg.dim);
+        parse_usize("num_heads", &mut cfg.num_heads);
+        parse_usize("mlp_dim", &mut cfg.mlp_dim);
+        parse_usize("default_max_patches", &mut cfg.default_max_patches);
+        if let Some(v) = meta.get("use_pos_2d") {
+            cfg.use_pos_2d = v == "true" || v == "1";
+        }
+        Self::from_tensors(cfg, tensors)
+    }
+
+    pub fn from_tensors(cfg: SiglitConfig, tensors: HashMap<String, Tensor>) -> Result<Self> {
+        if cfg.num_heads == 0 || !cfg.dim.is_multiple_of(cfg.num_heads) {
+            bail!("SiglitConfig: dim {} 은 num_heads {} 의 배수여야 합니다", cfg.dim, cfg.num_heads);
+        }
+        let get = |name: &str, expected: &[usize]| -> Result<Tensor> {
+            let t = tensors
+                .get(name)
+                .with_context(|| format!("siglit_head 에 {name} 텐서가 없습니다"))?
+                .to_dtype(DType::F32)?;
+            check_dims(&t, name, expected)?;
+            Ok(t)
+        };
+        let (ci, ti, d, m) = (cfg.in_dim, cfg.text_in_dim, cfg.dim, cfg.mlp_dim);
+        let in_proj_w = get("vision.map.in_proj_weight", &[3 * d, d])?;
+        let in_proj_b = get("vision.map.in_proj_bias", &[3 * d])?;
+        let map_q_w_t = in_proj_w.narrow(0, 0, d)?.t()?.contiguous()?;
+        let map_k_w_t = in_proj_w.narrow(0, d, d)?.t()?.contiguous()?;
+        let map_v_w_t = in_proj_w.narrow(0, 2 * d, d)?.t()?.contiguous()?;
+        let map_q_b = in_proj_b.narrow(0, 0, d)?.contiguous()?;
+        let map_k_b = in_proj_b.narrow(0, d, d)?.contiguous()?;
+        let map_v_b = in_proj_b.narrow(0, 2 * d, d)?.contiguous()?;
+
+        let logit_scale = get("logit_scale", &[1])?.to_vec1::<f32>()?[0];
+        let logit_bias = get("logit_bias", &[1])?.to_vec1::<f32>()?[0];
+
+        Ok(Self {
+            pos_proj_w_t: get("vision.pos_proj.weight", &[ci, 4])?.t()?.contiguous()?,
+            pos_proj_b: get("vision.pos_proj.bias", &[ci])?,
+            pos_scale: get("vision.pos_scale", &[1])?,
+            in_norm_w: get("vision.in_norm.weight", &[ci])?,
+            in_norm_b: get("vision.in_norm.bias", &[ci])?,
+            in_proj_w_t: get("vision.in_proj.weight", &[d, ci])?.t()?.contiguous()?,
+            in_proj_b: get("vision.in_proj.bias", &[d])?,
+            map_probe: get("vision.map.probe", &[1, 1, d])?,
+            map_q_w_t,
+            map_q_b,
+            map_k_w_t,
+            map_k_b,
+            map_v_w_t,
+            map_v_b,
+            map_out_w_t: get("vision.map.out_proj.weight", &[d, d])?.t()?.contiguous()?,
+            map_out_b: get("vision.map.out_proj.bias", &[d])?,
+            map_ln_w: get("vision.map.layernorm.weight", &[d])?,
+            map_ln_b: get("vision.map.layernorm.bias", &[d])?,
+            map_fc1_w_t: get("vision.map.mlp.fc1.weight", &[m, d])?.t()?.contiguous()?,
+            map_fc1_b: get("vision.map.mlp.fc1.bias", &[m])?,
+            map_fc2_w_t: get("vision.map.mlp.fc2.weight", &[d, m])?.t()?.contiguous()?,
+            map_fc2_b: get("vision.map.mlp.fc2.bias", &[d])?,
+            text_in_w_t: get("text.in_proj.weight", &[d, ti])?.t()?.contiguous()?,
+            text_in_b: get("text.in_proj.bias", &[d])?,
+            text_conv_w: get("text.conv.weight", &[d, d, 3])?,
+            text_conv_b: get("text.conv.bias", &[d])?,
+            text_norm_w: get("text.norm.weight", &[d])?,
+            text_norm_b: get("text.norm.bias", &[d])?,
+            text_pool_w_t: get("text.pool.weight", &[1, d])?.t()?.contiguous()?,
+            text_pool_b: get("text.pool.bias", &[1])?,
+            text_out_w_t: get("text.out_proj.weight", &[d, d])?.t()?.contiguous()?,
+            text_out_b: get("text.out_proj.bias", &[d])?,
+            cfg,
+            logit_scale,
+            logit_bias,
+        })
+    }
+
+    pub fn config(&self) -> &SiglitConfig {
+        &self.cfg
+    }
+
+    pub fn logit_params(&self) -> (f32, f32) {
+        (self.logit_scale, self.logit_bias)
+    }
+
+    fn map_mlp(&self, x: &Tensor) -> Result<Tensor> {
+        let h = x.matmul(&self.map_fc1_w_t)?.broadcast_add(&self.map_fc1_b)?.gelu_erf()?;
+        Ok(h.matmul(&self.map_fc2_w_t)?.broadcast_add(&self.map_fc2_b)?)
+    }
+
+    /// 행 우선 2D CogViT 특징 `[rows * cols, in_dim]` 을 L2 정규화된 패치 격자 및 전역 풀링 벡터로 투영합니다.
+    pub fn project_grid(&self, raw_row_major: &[f32], rows: usize, cols: usize, width: u32, height: u32) -> Result<PatchGrid> {
+        let n = rows * cols;
+        if n == 0 || raw_row_major.len() != n * self.cfg.in_dim {
+            bail!(
+                "패치 특징 길이가 맞지 않습니다: {} != {}×{}×{}",
+                raw_row_major.len(),
+                rows,
+                cols,
+                self.cfg.in_dim
+            );
+        }
+        let d = self.cfg.dim;
+        let nh = self.cfg.num_heads;
+        let hd = d / nh;
+        let dev = &Device::Cpu;
+        let mut x = Tensor::from_slice(raw_row_major, (n, self.cfg.in_dim), dev)?;
+        if self.cfg.use_pos_2d {
+            let mut coords = Vec::with_capacity(n * 4);
+            for r in 0..rows {
+                let yn = 2.0 * ((r as f32 + 0.5) / rows as f32) - 1.0;
+                for c in 0..cols {
+                    let xn = 2.0 * ((c as f32 + 0.5) / cols as f32) - 1.0;
+                    coords.extend_from_slice(&[yn, xn, yn * yn, xn * xn]);
+                }
+            }
+            let coord_t = Tensor::from_vec(coords, (n, 4), dev)?;
+            let pos = coord_t
+                .matmul(&self.pos_proj_w_t)?
+                .broadcast_add(&self.pos_proj_b)?
+                .broadcast_mul(&self.pos_scale)?;
+            x = (x + pos)?;
+        }
+        let h0 = layer_norm(&x, &self.in_norm_w, &self.in_norm_b, LN_EPS)?
+            .matmul(&self.in_proj_w_t)?
+            .broadcast_add(&self.in_proj_b)?;
+
+        // Dense patch branch (attention weight 결합 건너뛰기: v -> out_proj -> residual MLP)
+        let v_all = h0.matmul(&self.map_v_w_t)?.broadcast_add(&self.map_v_b)?;
+        let vp = v_all.matmul(&self.map_out_w_t)?.broadcast_add(&self.map_out_b)?;
+        let patches_t = (&vp + self.map_mlp(&layer_norm(&vp, &self.map_ln_w, &self.map_ln_b, LN_EPS)?)?)?;
+
+        // Pooled global branch (probe query -> MHA -> out_proj -> residual MLP)
+        let q = self
+            .map_probe
+            .reshape((1, d))?
+            .matmul(&self.map_q_w_t)?
+            .broadcast_add(&self.map_q_b)?
+            .reshape((1, 1, nh, hd))?
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((nh, 1, hd))?;
+        let k = h0
+            .matmul(&self.map_k_w_t)?
+            .broadcast_add(&self.map_k_b)?
+            .reshape((1, n, nh, hd))?
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((nh, n, hd))?;
+        let v = v_all
+            .reshape((1, n, nh, hd))?
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((nh, n, hd))?;
+        let attn = full_attention(&q, &k, &v, 1.0 / (hd as f64).sqrt(), ATTN_QUERY_CHUNK)?
+            .transpose(0, 1)?
+            .contiguous()?
+            .reshape((1, d))?;
+        let vg = attn.matmul(&self.map_out_w_t)?.broadcast_add(&self.map_out_b)?;
+        let pooled_t = (&vg + self.map_mlp(&layer_norm(&vg, &self.map_ln_w, &self.map_ln_b, LN_EPS)?)?)?.squeeze(0)?;
+
+        let mut patches = patches_t.flatten_all()?.to_vec1::<f32>()?;
+        patches.chunks_mut(d).for_each(l2_normalize);
+        let mut pooled = pooled_t.to_vec1::<f32>()?;
+        l2_normalize(&mut pooled);
+
+        Ok(PatchGrid { rows, cols, dim: d, patches, pooled, width, height })
+    }
+
+    /// 공유 토큰 임베딩 `[L, text_in_dim]` 을 L2 정규화된 `[dim]` 쿼리 벡터로 변환합니다.
+    pub fn encode_text_embeds(&self, embeds: &Tensor) -> Result<Vec<f32>> {
+        let (l, c) = embeds.dims2()?;
+        if l == 0 || c != self.cfg.text_in_dim {
+            bail!("텍스트 임베딩 모양이 [L, {}] 여야 하는데 [{l}, {c}] 입니다", self.cfg.text_in_dim);
+        }
+        let x = if embeds.dtype() == DType::F32 && embeds.device().is_cpu() {
+            embeds.clone()
+        } else {
+            embeds.to_device(&Device::Cpu)?.to_dtype(DType::F32)?
+        };
+        let h = x.matmul(&self.text_in_w_t)?.broadcast_add(&self.text_in_b)?.gelu_erf()?;
+        let h_ncl = h.t()?.unsqueeze(0)?.contiguous()?;
+        let conv = h_ncl
+            .conv1d(&self.text_conv_w, 1, 1, 1, 1)?
+            .squeeze(0)?
+            .t()?
+            .broadcast_add(&self.text_conv_b)?
+            .gelu_erf()?;
+        let h = layer_norm(&(h + conv)?, &self.text_norm_w, &self.text_norm_b, LN_EPS)?;
+        let scores = h.matmul(&self.text_pool_w_t)?.broadcast_add(&self.text_pool_b)?.squeeze(1)?;
+        let weights = softmax_last_dim(&scores.unsqueeze(0)?)?.squeeze(0)?.unsqueeze(1)?;
+        let pooled = h.broadcast_mul(&weights)?.sum(0)?.unsqueeze(0)?;
+        let mut out = pooled
+            .matmul(&self.text_out_w_t)?
+            .broadcast_add(&self.text_out_b)?
+            .squeeze(0)?
+            .to_vec1::<f32>()?;
+        l2_normalize(&mut out);
+        Ok(out)
+    }
+
+    /// 각 패치와 정규화된 텍스트 쿼리 벡터 간의 Sigmoid 확률 `sigmoid(exp(scale) * dot + bias)`.
+    pub fn patch_probabilities(&self, grid: &PatchGrid, query: &[f32]) -> Result<Vec<f32>> {
+        if grid.dim != self.cfg.dim || query.len() != self.cfg.dim {
+            bail!("차원 불일치: grid={}, query={}, head={}", grid.dim, query.len(), self.cfg.dim);
+        }
+        let t = self.logit_scale.exp();
+        let b = self.logit_bias;
+        Ok((0..grid.len())
+            .map(|i| {
+                let p = grid.patch(i);
+                let dot: f32 = p.iter().zip(query).map(|(x, y)| x * y).sum();
+                let z = t * dot + b;
+                1.0 / (1.0 + (-z).exp())
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::verify::det_normal;
+    use crate::ai::weights::testing::TempDir;
+
+    fn synthetic_tensors(cfg: &SiglitConfig) -> HashMap<String, Tensor> {
+        let mut m = HashMap::new();
+        let mut seed = 1000u64;
+        let mut make = |shape: &[usize], gain: f32| -> Tensor {
+            seed += 1;
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = det_normal(n, seed).into_iter().map(|x| x * gain).collect();
+            Tensor::from_vec(v, shape, &Device::Cpu).unwrap()
+        };
+        let (ci, ti, d, mlp) = (cfg.in_dim, cfg.text_in_dim, cfg.dim, cfg.mlp_dim);
+        m.insert("vision.pos_proj.weight".into(), make(&[ci, 4], 0.1));
+        m.insert("vision.pos_proj.bias".into(), make(&[ci], 0.01));
+        m.insert("vision.pos_scale".into(), Tensor::from_vec(vec![0.2f32], &[1], &Device::Cpu).unwrap());
+        m.insert("vision.in_norm.weight".into(), Tensor::ones(&[ci], DType::F32, &Device::Cpu).unwrap());
+        m.insert("vision.in_norm.bias".into(), Tensor::zeros(&[ci], DType::F32, &Device::Cpu).unwrap());
+        m.insert("vision.in_proj.weight".into(), make(&[d, ci], 0.1));
+        m.insert("vision.in_proj.bias".into(), make(&[d], 0.01));
+        m.insert("vision.map.probe".into(), make(&[1, 1, d], 0.1));
+        m.insert("vision.map.in_proj_weight".into(), make(&[3 * d, d], 0.1));
+        m.insert("vision.map.in_proj_bias".into(), make(&[3 * d], 0.01));
+        m.insert("vision.map.out_proj.weight".into(), make(&[d, d], 0.1));
+        m.insert("vision.map.out_proj.bias".into(), make(&[d], 0.01));
+        m.insert("vision.map.layernorm.weight".into(), Tensor::ones(&[d], DType::F32, &Device::Cpu).unwrap());
+        m.insert("vision.map.layernorm.bias".into(), Tensor::zeros(&[d], DType::F32, &Device::Cpu).unwrap());
+        m.insert("vision.map.mlp.fc1.weight".into(), make(&[mlp, d], 0.1));
+        m.insert("vision.map.mlp.fc1.bias".into(), make(&[mlp], 0.01));
+        m.insert("vision.map.mlp.fc2.weight".into(), make(&[d, mlp], 0.1));
+        m.insert("vision.map.mlp.fc2.bias".into(), make(&[d], 0.01));
+        m.insert("text.in_proj.weight".into(), make(&[d, ti], 0.1));
+        m.insert("text.in_proj.bias".into(), make(&[d], 0.01));
+        m.insert("text.conv.weight".into(), make(&[d, d, 3], 0.05));
+        m.insert("text.conv.bias".into(), make(&[d], 0.01));
+        m.insert("text.norm.weight".into(), Tensor::ones(&[d], DType::F32, &Device::Cpu).unwrap());
+        m.insert("text.norm.bias".into(), Tensor::zeros(&[d], DType::F32, &Device::Cpu).unwrap());
+        m.insert("text.pool.weight".into(), make(&[1, d], 0.1));
+        m.insert("text.pool.bias".into(), make(&[1], 0.01));
+        m.insert("text.out_proj.weight".into(), make(&[d, d], 0.1));
+        m.insert("text.out_proj.bias".into(), make(&[d], 0.01));
+        m.insert("logit_scale".into(), Tensor::from_vec(vec![10f32.ln()], &[1], &Device::Cpu).unwrap());
+        m.insert("logit_bias".into(), Tensor::from_vec(vec![-10.0f32], &[1], &Device::Cpu).unwrap());
+        m
+    }
+
+    #[test]
+    fn project_grid_and_text_embeds_produce_unit_vectors_and_round_trip() -> Result<()> {
+        let cfg = SiglitConfig {
+            in_dim: 16,
+            text_in_dim: 24,
+            dim: 8,
+            num_heads: 2,
+            mlp_dim: 16,
+            default_max_patches: 64,
+            use_pos_2d: true,
+        };
+        let tensors = synthetic_tensors(&cfg);
+        let dir = TempDir::new("siglit");
+        let path = dir.0.join("siglit_head.safetensors");
+        candle_core::safetensors::save(&tensors, &path)?;
+
+        let head = SiglitHead::from_file(&path)?;
+        assert_eq!(head.config().in_dim, 16);
+        assert_eq!(head.config().text_in_dim, 24);
+        assert_eq!(head.config().dim, 8);
+
+        let raw = det_normal(6 * 16, 42);
+        let grid = head.project_grid(&raw, 2, 3, 420, 280)?;
+        assert_eq!((grid.rows, grid.cols, grid.dim), (2, 3, 8));
+        for i in 0..grid.len() {
+            let n: f32 = grid.patch(i).iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!((n - 1.0).abs() < 1e-5, "patch {i} norm={n}");
+        }
+        let pn: f32 = grid.pooled.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((pn - 1.0).abs() < 1e-5, "pooled norm={pn}");
+
+        let e1 = Tensor::from_vec(det_normal(3 * 24, 1), (3, 24), &Device::Cpu)?;
+        let e2 = Tensor::from_vec(det_normal(1 * 24, 2), (1, 24), &Device::Cpu)?;
+        let q1 = head.encode_text_embeds(&e1)?;
+        let q2 = head.encode_text_embeds(&e2)?;
+        assert!((q1.iter().map(|v| v * v).sum::<f32>().sqrt() - 1.0).abs() < 1e-5);
+        assert!((q2.iter().map(|v| v * v).sum::<f32>().sqrt() - 1.0).abs() < 1e-5);
+        assert!(q1.iter().zip(&q2).any(|(a, b)| (a - b).abs() > 1e-3));
+
+        let probs = head.patch_probabilities(&grid, &q1)?;
+        assert_eq!(probs.len(), 6);
+        assert!(probs.iter().all(|&p| (0.0..=1.0).contains(&p)));
+        Ok(())
+    }
+}

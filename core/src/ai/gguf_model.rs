@@ -66,7 +66,7 @@ pub fn load_active(model_dir: &Path) -> Result<ActiveModel> {
     let block_count = get_u32(&content.metadata, &format!("{architecture}.block_count"))?;
     let embedding_length = get_u32(&content.metadata, &format!("{architecture}.embedding_length"))?;
     let vocab_size = get_u32(&content.metadata, &format!("{architecture}.vocab_size"))?;
-    if !matches!(architecture.as_str(), "zoro" | "gocr" | "siglip2") {
+    if !matches!(architecture.as_str(), "zoro" | "GravityOCR-KO" | "gocr" | "siglip2") {
         bail!("이 엔진이 아직 다루지 않는 구조입니다: {architecture}");
     }
     Ok(ActiveModel {
@@ -138,8 +138,9 @@ mod tests {
     fn real_active_models_open() -> Result<()> {
         let zoro = load_active(&zorogravity_models::model_dir("zoro"))?;
         assert_eq!((zoro.architecture.as_str(), zoro.block_count, zoro.embedding_length), ("zoro", 32, 2560));
-        let gocr = load_active(&zorogravity_models::model_dir("gocr"))?;
-        assert_eq!((gocr.architecture.as_str(), gocr.block_count, gocr.embedding_length), ("gocr", 16, 1536));
+        let gocr = load_active(&zorogravity_models::model_dir("GravityOCR-KO"))?;
+        assert!(matches!(gocr.architecture.as_str(), "GravityOCR-KO" | "gocr"));
+        assert_eq!((gocr.block_count, gocr.embedding_length), (16, 1536));
         Ok(())
     }
 }

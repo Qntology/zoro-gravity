@@ -10,6 +10,7 @@ pub mod ai;
 pub mod audit;
 pub mod case;
 pub mod decision;
+pub mod domain;
 pub mod drafting;
 pub mod evidence;
 pub mod factcheck;

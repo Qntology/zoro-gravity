@@ -7275,6 +7275,7 @@ dependencies = [
  "anyhow",
  "candle-core",
  "serde_json",
+ "zorogravity-core",
 ]
 
 [[package]]
@@ -7291,6 +7292,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
+ "serde_json",
  "ureq",
 ]
 

@@ -1,5 +1,5 @@
 //! 모델 다운로드. logis-center 의 `download_model` 과 같이 `.tmp` 로 받은 뒤 이름을 바꾸고, 진행률을 이벤트로 알립니다.
-//! 수 GB 파일이라 끊긴 곳부터 이어 받고, 서버가 알려 준 크기만큼 받았는지 확인합니다.
+//! 공식 원본 파일은 `<모델>/bf16/` 에 저장되며, 원격 Hugging Face 경로에서는 `bf16/` 접두어를 뗍니다.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -9,36 +9,37 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use ureq::Agent;
 
-use crate::{entry, model_dir, ModelEntry};
+use crate::{entry, model_dir, originals_present, ModelEntry};
 
-/// 내려받는 곳. 기본은 Hugging Face 이고, 망이 분리된 곳은 같은 경로 구조의 미러를 지정합니다.
 const HUB: &str = "https://huggingface.co";
-/// 미러 주소를 정하는 환경 변수
 pub const MIRROR_ENV: &str = "ZOROGRAVITY_MODEL_MIRROR";
 
 const CHUNK: usize = 1 << 20;
 
-/// 진행률 이벤트 (logis-center 의 `download_progress` 와 같은 내용)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Progress {
     pub model: &'static str,
-    /// 모델 전체의 진행률 (0 ~ 100)
     pub percent: u32,
     pub message: String,
 }
 
-fn url(repo: &str, file: &str) -> String {
-    let base = std::env::var(MIRROR_ENV).ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| HUB.to_string());
-    format!("{}/{repo}/resolve/main/{file}", base.trim_end_matches('/'))
+fn remote_name(local: &str) -> &str {
+    local.strip_prefix("bf16/").unwrap_or(local)
 }
 
-/// `bytes 100-199/200` → 200
+fn url(repo: &str, file: &str) -> String {
+    let base = std::env::var(MIRROR_ENV).ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| HUB.to_string());
+    format!("{}/{repo}/resolve/main/{}", base.trim_end_matches('/'), remote_name(file))
+}
+
 fn content_range_total(value: &str) -> Option<u64> {
     value.rsplit('/').next()?.trim().parse().ok()
 }
 
-/// 파일 하나를 `.tmp` 로 받습니다. 끊기면 `.tmp` 를 남겨서 다음에 이어 받습니다. `on_bytes` 는 받은 총량과 서버가 알려 준 크기를 받습니다.
 fn fetch(agent: &Agent, url: &str, tmp: &Path, on_bytes: &mut dyn FnMut(u64, Option<u64>)) -> Result<()> {
+    if let Some(parent) = tmp.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let have = fs::metadata(tmp).map_or(0, |m| m.len());
     let mut request = agent.get(url);
     if have > 0 {
@@ -46,13 +47,11 @@ fn fetch(agent: &Agent, url: &str, tmp: &Path, on_bytes: &mut dyn FnMut(u64, Opt
     }
     let response = match request.call() {
         Err(ureq::Error::StatusCode(416)) => {
-            // 이어 받을 자리가 파일 끝을 넘었습니다. 파일이 바뀐 것이므로 처음부터 받습니다.
             fs::remove_file(tmp)?;
             return fetch(agent, url, tmp, on_bytes);
         }
         other => other.with_context(|| format!("다운로드 실패: {url}"))?,
     };
-    // 서버가 범위 요청을 무시하면 처음부터 다시 보냅니다.
     let resumed = response.status() == 206;
     let total = if resumed {
         response.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(content_range_total)
@@ -83,7 +82,10 @@ fn fetch(agent: &Agent, url: &str, tmp: &Path, on_bytes: &mut dyn FnMut(u64, Opt
 fn run(entry: &'static ModelEntry, repo: &str, on: &mut dyn FnMut(Progress)) -> Result<()> {
     let dir = model_dir(entry.name);
     fs::create_dir_all(&dir).with_context(|| format!("모델 폴더를 만들 수 없습니다: {}", dir.display()))?;
-    // 파일을 받는 데 몇 분이 걸려서 연결을 재사용할 이득이 없습니다. 쉬던 연결은 서버가 닫았을 수 있습니다.
+    if originals_present(&dir, entry) {
+        on(Progress { model: entry.name, percent: 100, message: "원본 준비됨".to_string() });
+        return Ok(());
+    }
     let agent: Agent = Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
@@ -106,13 +108,11 @@ fn run(entry: &'static ModelEntry, repo: &str, on: &mut dyn FnMut(Progress)) -> 
         let tmp = dir.join(format!("{}.tmp", file.name));
         let mut last = u32::MAX;
         fetch(&agent, &link, &tmp, &mut |bytes, size| {
-            // 저장소의 파일이 바뀌어도 어긋나지 않게, 이 파일의 몫은 서버가 알려 준 크기로 나눕니다.
             let part = match size {
                 Some(size) if size > 0 => (bytes as f64 / size as f64).min(1.0),
                 _ => 0.0,
             };
             let percent = percent_at(done + (file.bytes as f64 * part) as u64);
-            // 1 MiB 마다 알리면 너무 잦아서 숫자가 바뀔 때만 알립니다.
             if percent != last {
                 last = percent;
                 on(Progress { model: entry.name, percent, message: format!("다운로드 중: {}", file.name) });
@@ -121,11 +121,11 @@ fn run(entry: &'static ModelEntry, repo: &str, on: &mut dyn FnMut(Progress)) -> 
         fs::rename(&tmp, &path).with_context(|| format!("파일을 옮길 수 없습니다: {}", path.display()))?;
         done += file.bytes;
     }
-    on(Progress { model: entry.name, percent: 100, message: "완료".to_string() });
+    on(Progress { model: entry.name, percent: 100, message: "원본 다운로드 완료".to_string() });
     Ok(())
 }
 
-/// 모델을 내려받습니다. 끝날 때까지 돌아오지 않으므로 앱은 별도 스레드에서 부릅니다.
+/// 모델의 공식 원본(`bf16/`)을 내려받습니다. 끝날 때까지 돌아오지 않으므로 앱은 별도 스레드에서 부릅니다.
 pub fn download(name: &str, on: &mut dyn FnMut(Progress)) -> Result<()> {
     let entry = entry(name).ok_or_else(|| anyhow!("모르는 모델입니다: {name}"))?;
     let Some(repo) = entry.repo else {
@@ -138,22 +138,18 @@ pub fn download(name: &str, on: &mut dyn FnMut(Progress)) -> Result<()> {
 mod tests {
     use super::*;
     use crate::testing::TempModels;
-    use crate::status;
+    use crate::GRAVITY_OCR_MODEL;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    /// 받은 요청의 (경로, 이어 받을 자리)
     type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
-    /// 범위 요청을 지원하는 작은 서버. 파일은 `/<저장소>/resolve/main/<이름>` 으로 내줍니다.
     struct Mirror {
         files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-        /// 범위 요청을 무시할지, 응답을 몇 바이트에서 끊을지
         ignore_range: Arc<Mutex<bool>>,
         cut_at: Arc<Mutex<Option<usize>>>,
-        /// 알리지 않고 연결을 닫을지 (쉬는 연결을 서버가 먼저 닫는 경우)
         silent_close: Arc<Mutex<bool>>,
         requests: Seen,
         base: String,
@@ -213,7 +209,6 @@ mod tests {
                     let end = cut.lock().unwrap().take().map_or(body.len(), |c| c.min(body.len()));
                     let _ = s.write_all(&body[start..end.max(start)]);
                     if *silent.lock().unwrap() {
-                        // 클라이언트가 이 연결로 다음 요청을 보낸 뒤에 닫습니다.
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 }
@@ -227,7 +222,7 @@ mod tests {
             let mut files = self.files.lock().unwrap();
             for (i, f) in e.files.iter().enumerate() {
                 let body: Vec<u8> = (0..size + i).map(|b| (b % 251) as u8).collect();
-                files.insert(format!("/{}/resolve/main/{}", e.repo.unwrap(), f.name), body);
+                files.insert(format!("/{}/resolve/main/{}", e.repo.unwrap(), remote_name(f.name)), body);
             }
         }
     }
@@ -247,9 +242,9 @@ mod tests {
     #[test]
     fn links_point_at_the_hub_or_the_mirror() {
         let _t = TempModels::new("url");
-        assert_eq!(url("Qntology/zoro-1-gguf", "active.json"), "https://huggingface.co/Qntology/zoro-1-gguf/resolve/main/active.json");
+        assert_eq!(url("trillionlabs/Zoro-1", "bf16/config.json"), "https://huggingface.co/trillionlabs/Zoro-1/resolve/main/config.json");
         std::env::set_var(MIRROR_ENV, "http://mirror.local/hf/");
-        assert_eq!(url("a/b", "c.gguf"), "http://mirror.local/hf/a/b/resolve/main/c.gguf");
+        assert_eq!(url("a/b", "bf16/c.safetensors"), "http://mirror.local/hf/a/b/resolve/main/c.safetensors");
         std::env::remove_var(MIRROR_ENV);
     }
 
@@ -263,94 +258,93 @@ mod tests {
     fn downloads_every_file_and_reports_rising_progress() {
         let t = TempModels::new("ok");
         let mirror = Mirror::start();
-        mirror.add_model("gocr", 2048);
-        let (result, seen) = collect("gocr");
+        mirror.add_model(GRAVITY_OCR_MODEL, 2048);
+        let (result, seen) = collect(GRAVITY_OCR_MODEL);
         result.unwrap();
-        let dir = t.path().join("gocr");
-        for (i, f) in entry("gocr").unwrap().files.iter().enumerate() {
+        let dir = t.path().join(GRAVITY_OCR_MODEL);
+        for (i, f) in entry(GRAVITY_OCR_MODEL).unwrap().files.iter().enumerate() {
             assert_eq!(fs::metadata(dir.join(f.name)).unwrap().len(), 2048 + i as u64, "{}", f.name);
             assert!(!dir.join(format!("{}.tmp", f.name)).exists());
         }
         assert_eq!(seen.last().unwrap().percent, 100);
-        assert!(seen.windows(2).all(|w| w[0].percent <= w[1].percent), "진행률이 뒤로 가면 안 됩니다");
-        assert!(status().iter().find(|s| s.entry.name == "gocr").unwrap().installed);
+        assert!(seen.windows(2).all(|w| w[0].percent <= w[1].percent));
+        assert!(originals_present(&dir, entry(GRAVITY_OCR_MODEL).unwrap()));
     }
 
-    /// 큰 파일을 받는 동안 쉬던 연결을 서버가 닫아도 다음 파일을 받을 수 있어야 합니다.
     #[test]
     fn a_connection_closed_by_the_server_is_not_reused_for_the_next_file() {
         let _t = TempModels::new("close");
         let mirror = Mirror::start();
-        mirror.add_model("gocr", 1024);
+        mirror.add_model(GRAVITY_OCR_MODEL, 1024);
         *mirror.silent_close.lock().unwrap() = true;
-        collect("gocr").0.unwrap();
+        collect(GRAVITY_OCR_MODEL).0.unwrap();
     }
 
     #[test]
     fn files_already_there_are_not_fetched_again() {
         let t = TempModels::new("skip");
         let mirror = Mirror::start();
-        mirror.add_model("gocr", 16);
-        fs::create_dir_all(t.path().join("gocr")).unwrap();
-        fs::write(t.path().join("gocr/gocr-q8.gguf"), b"kept").unwrap();
-        collect("gocr").0.unwrap();
-        assert_eq!(fs::read(t.path().join("gocr/gocr-q8.gguf")).unwrap(), b"kept");
-        assert!(!mirror.requests.lock().unwrap().iter().any(|(p, _)| p.ends_with("gocr-q8.gguf")));
+        mirror.add_model(GRAVITY_OCR_MODEL, 16);
+        fs::create_dir_all(t.path().join(GRAVITY_OCR_MODEL).join("bf16")).unwrap();
+        fs::write(t.path().join(GRAVITY_OCR_MODEL).join("bf16/model.safetensors"), b"kept").unwrap();
+        collect(GRAVITY_OCR_MODEL).0.unwrap();
+        assert_eq!(fs::read(t.path().join(GRAVITY_OCR_MODEL).join("bf16/model.safetensors")).unwrap(), b"kept");
+        assert!(!mirror.requests.lock().unwrap().iter().any(|(p, _)| p.ends_with("model.safetensors")));
     }
 
     #[test]
     fn a_broken_connection_keeps_the_partial_file_and_the_next_run_resumes() {
         let t = TempModels::new("resume");
         let mirror = Mirror::start();
-        mirror.add_model("gocr", 4096);
+        mirror.add_model(GRAVITY_OCR_MODEL, 4096);
         *mirror.cut_at.lock().unwrap() = Some(1000);
-        let (result, _) = collect("gocr");
-        assert!(result.is_err(), "받다 만 파일을 완성본으로 두면 안 됩니다");
-        let dir = t.path().join("gocr");
-        assert!(!dir.join("gocr-q8.gguf").exists());
-        assert_eq!(fs::metadata(dir.join("gocr-q8.gguf.tmp")).unwrap().len(), 1000);
-        assert!(!status()[1].installed);
+        let (result, _) = collect(GRAVITY_OCR_MODEL);
+        assert!(result.is_err());
+        let dir = t.path().join(GRAVITY_OCR_MODEL);
+        assert!(!dir.join("bf16/model.safetensors").exists());
+        assert_eq!(fs::metadata(dir.join("bf16/model.safetensors.tmp")).unwrap().len(), 1000);
+        assert!(!originals_present(&dir, entry(GRAVITY_OCR_MODEL).unwrap()));
 
-        collect("gocr").0.unwrap();
+        collect(GRAVITY_OCR_MODEL).0.unwrap();
         let want: Vec<u8> = (0..4096).map(|b| (b % 251) as u8).collect();
-        assert_eq!(fs::read(dir.join("gocr-q8.gguf")).unwrap(), want, "이어 받은 파일이 원본과 같아야 합니다");
+        assert_eq!(fs::read(dir.join("bf16/model.safetensors")).unwrap(), want);
         let seen = mirror.requests.lock().unwrap();
-        assert!(seen.iter().any(|(p, r)| p.ends_with("gocr-q8.gguf") && r.as_deref() == Some("1000")));
+        assert!(seen.iter().any(|(p, r)| p.ends_with("model.safetensors") && r.as_deref() == Some("1000")));
     }
 
     #[test]
     fn a_server_that_ignores_ranges_restarts_the_file() {
         let t = TempModels::new("restart");
         let mirror = Mirror::start();
-        mirror.add_model("gocr", 512);
+        mirror.add_model(GRAVITY_OCR_MODEL, 512);
         *mirror.ignore_range.lock().unwrap() = true;
-        let dir = t.path().join("gocr");
+        let dir = t.path().join(GRAVITY_OCR_MODEL).join("bf16");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("gocr-q8.gguf.tmp"), vec![0xAAu8; 100]).unwrap();
-        collect("gocr").0.unwrap();
+        fs::write(dir.join("model.safetensors.tmp"), vec![0xAAu8; 100]).unwrap();
+        collect(GRAVITY_OCR_MODEL).0.unwrap();
         let want: Vec<u8> = (0..512).map(|b| (b % 251) as u8).collect();
-        assert_eq!(fs::read(dir.join("gocr-q8.gguf")).unwrap(), want);
+        assert_eq!(fs::read(dir.join("model.safetensors")).unwrap(), want);
     }
 
     #[test]
     fn a_partial_file_longer_than_the_source_restarts_from_zero() {
         let t = TempModels::new("416");
         let mirror = Mirror::start();
-        mirror.add_model("gocr", 64);
-        let dir = t.path().join("gocr");
+        mirror.add_model(GRAVITY_OCR_MODEL, 64);
+        let dir = t.path().join(GRAVITY_OCR_MODEL).join("bf16");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("gocr-q8.gguf.tmp"), vec![0u8; 500]).unwrap();
-        collect("gocr").0.unwrap();
-        assert_eq!(fs::metadata(dir.join("gocr-q8.gguf")).unwrap().len(), 64);
+        fs::write(dir.join("model.safetensors.tmp"), vec![0u8; 500]).unwrap();
+        collect(GRAVITY_OCR_MODEL).0.unwrap();
+        assert_eq!(fs::metadata(dir.join("model.safetensors")).unwrap().len(), 64);
     }
 
     #[test]
     fn a_missing_file_is_an_error_and_leaves_nothing_behind() {
         let t = TempModels::new("404");
         let _mirror = Mirror::start();
-        let err = collect("gocr").0.unwrap_err();
-        assert!(format!("{err:#}").contains("gocr-q8.gguf"), "{err:#}");
-        assert!(!t.path().join("gocr/gocr-q8.gguf").exists());
+        let err = collect(GRAVITY_OCR_MODEL).0.unwrap_err();
+        assert!(format!("{err:#}").contains("model.safetensors"), "{err:#}");
+        assert!(!t.path().join(GRAVITY_OCR_MODEL).join("bf16/model.safetensors").exists());
     }
 
     #[test]

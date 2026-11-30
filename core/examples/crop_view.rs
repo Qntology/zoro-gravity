@@ -1,4 +1,4 @@
-//! 크롭 계획을 그림으로 봅니다. `siglip2_dump` 가 뽑은 특징을 쓰므로 GPU 가 필요 없습니다.
+//! 크롭 계획을 그림으로 봅니다. `gocr_siglit_dump` 가 뽑은 `GravityOCR-KO` 특징을 쓰므로 GPU 가 필요 없습니다.
 //!
 //!   crop_view <이미지> <특징.bin> <앵커.bin | none> <출력.png>
 //!

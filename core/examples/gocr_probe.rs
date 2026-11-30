@@ -44,7 +44,7 @@ fn main() -> Result<()> {
         Ok("verify") => Strategy::Speculative { early_exit: None },
         _ => Strategy::Speculative { early_exit: Some(EARLY_EXIT) },
     };
-    let engine = open(&model_dir("gocr"), residency.clone(), max_tokens, strategy)?;
+    let engine = open(&model_dir("GravityOCR-KO"), residency.clone(), max_tokens, strategy)?;
     let t = Instant::now();
     let out = engine.recognize(&[GocrInput { image: prepared, prompt }])?;
     let secs = t.elapsed().as_secs_f64();

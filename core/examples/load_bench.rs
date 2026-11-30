@@ -12,7 +12,6 @@ use zorogravity_core::ai::gocr::{self, Strategy};
 use zorogravity_core::ai::model_store::models_dir;
 use zorogravity_core::ai::ocr::{language_phase, vision_phase};
 use zorogravity_core::ai::residency::{Action, Budget, Phase, Residency};
-use zorogravity_core::ai::siglip2::Siglip2;
 use zorogravity_core::ai::zoro::ZoroBackbone;
 
 fn main() -> Result<()> {
@@ -25,16 +24,14 @@ fn main() -> Result<()> {
     println!("장치 {}", accel::backend_name(&device));
     let residency = Residency::shared(device.clone(), Budget::auto(&device));
     let zoro = ZoroBackbone::open(&root.join("zoro"), residency.clone())?;
-    let ocr = gocr::open(&root.join("gocr"), residency.clone(), 16, Strategy::Autoregressive)?;
-    let crop = Siglip2::open(&root.join("siglip2"), residency.clone())?;
+    let ocr = gocr::open(&root.join("GravityOCR-KO"), residency.clone(), 16, Strategy::Autoregressive)?;
     let blocks = ocr.spec().file.meta_usize("gocr.block_count")?;
 
     let plan = zoro.model().plan().to_vec();
     let steps: Vec<(&str, _, Vec<Phase>)> = vec![
         ("zoro 판단", zoro.model().spec().clone(), plan),
-        ("siglip2 비전", crop.spec().clone(), vec![zorogravity_core::ai::siglip2::vision_phase()]),
-        ("gocr 비전", ocr.spec().clone(), vec![vision_phase()]),
-        ("gocr 언어", ocr.spec().clone(), vec![language_phase(blocks)]),
+        ("GravityOCR-KO 비전", ocr.spec().clone(), vec![vision_phase()]),
+        ("GravityOCR-KO 언어", ocr.spec().clone(), vec![language_phase(blocks)]),
     ];
 
     let mut res = residency.lock().unwrap();

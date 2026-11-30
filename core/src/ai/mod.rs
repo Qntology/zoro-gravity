@@ -21,6 +21,7 @@ pub mod jev_head;
 pub mod kv_turbo;
 pub mod ocr;
 pub mod pointer;
+pub mod prepare;
 pub mod residency;
 pub mod runtime;
 pub mod siglip2;

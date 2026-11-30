@@ -117,13 +117,9 @@ fn merger_norm(w: &Loaded, x: &Tensor) -> Result<Tensor> {
     layer_norm(x, &weight, &bias, 1e-5)
 }
 
-/// 이미지 한 장을 이미지 토큰으로 바꿉니다. 결과는 `[병합 토큰 수, 1536]` F32 이고 `w` 의 장치에 있습니다.
-pub fn encode(cfg: &GocrConfig, w: &Loaded, img: &PreparedImage, device: &Device) -> Result<Tensor> {
-    encode_batch(cfg, w, &[img], device)
-}
-
-/// 격자가 같은 이미지들을 한 번에 이미지 토큰으로 바꿉니다. 결과는 이미지 순서대로 이어 붙인 `[B × 병합 토큰 수, 1536]` 입니다.
-pub fn encode_batch(cfg: &GocrConfig, w: &Loaded, imgs: &[&PreparedImage], device: &Device) -> Result<Tensor> {
+/// CogViT 24개 블록 + `post_layernorm` 까지만 통과한 14×14 패치 특징 `[B * grid_h * grid_w, v_hidden]` F32.
+/// 패치 순서는 CogViT 내부의 2×2 병합 블록 순서입니다 ([`unshuffle_merge_grid`] 로 행 우선 2D 격자로 되돌립니다).
+pub fn encode_post_norm_batch(cfg: &GocrConfig, w: &Loaded, imgs: &[&PreparedImage], device: &Device) -> Result<Tensor> {
     let first = imgs.first().context("이미지가 없습니다")?;
     if imgs.iter().any(|i| (i.grid_h, i.grid_w) != (first.grid_h, first.grid_w)) {
         bail!("묶음 안의 격자가 다릅니다");
@@ -137,7 +133,29 @@ pub fn encode_batch(cfg: &GocrConfig, w: &Loaded, imgs: &[&PreparedImage], devic
     for i in 0..cfg.v_depth {
         x = block(cfg, w, i, &x, &rope, batch)?;
     }
-    let x = norm(w, "post_layernorm", &x, cfg.v_rms_eps)?;
+    norm(w, "post_layernorm", &x, cfg.v_rms_eps)
+}
+
+/// 2×2 병합 블록 순서 `[B * grid_h * grid_w, C]` 를 행 우선 2D 격자 `[B, grid_h * grid_w, C]` 로 되돌립니다.
+pub fn unshuffle_merge_grid(x: &Tensor, batch: usize, grid_h: usize, grid_w: usize, merge: usize) -> Result<Tensor> {
+    let (_, hidden) = x.dims2()?;
+    let (mr, mc) = (grid_h / merge, grid_w / merge);
+    Ok(x.reshape((batch, mr, mc, merge, merge, hidden))?
+        .permute((0, 1, 3, 2, 4, 5))?
+        .contiguous()?
+        .reshape((batch, grid_h * grid_w, hidden))?)
+}
+
+/// 이미지 한 장을 이미지 토큰으로 바꿉니다. 결과는 `[병합 토큰 수, 1536]` F32 이고 `w` 의 장치에 있습니다.
+pub fn encode(cfg: &GocrConfig, w: &Loaded, img: &PreparedImage, device: &Device) -> Result<Tensor> {
+    encode_batch(cfg, w, &[img], device)
+}
+
+/// 격자가 같은 이미지들을 한 번에 이미지 토큰으로 바꿉니다. 결과는 이미지 순서대로 이어 붙인 `[B × 병합 토큰 수, 1536]` 입니다.
+pub fn encode_batch(cfg: &GocrConfig, w: &Loaded, imgs: &[&PreparedImage], device: &Device) -> Result<Tensor> {
+    let first = imgs.first().context("이미지가 없습니다")?;
+    let n = imgs.len() * first.n_patches();
+    let x = encode_post_norm_batch(cfg, w, imgs, device)?;
     // 2×2 패치 → 병합 토큰 하나: [M, 4, C] → [M, C, 4] 로 펴서 펼친 다운샘플 가중치와 맞춥니다.
     let mm = cfg.v_merge * cfg.v_merge;
     let m = n / mm;
@@ -361,6 +379,29 @@ mod tests {
         // 두 번째 패치 (0,1): 행 주파수(앞 4개)는 각 0, 열 주파수(뒤 4개)는 각이 있음
         assert!((a[16] - b[16]).abs() < 1e-6, "행 축 주파수는 행 0 에서 회전하지 않습니다");
         assert!(a[16..32].iter().zip(&b[16..32]).any(|(p, q)| (p - q).abs() > 1e-3), "열 축은 회전합니다");
+        Ok(())
+    }
+
+    #[test]
+    fn unshuffle_recovers_row_major_coordinates() -> Result<()> {
+        // 4x6 격자 (merge=2): (mr, mc, i, j) 순서로 좌표 값 r*100 + c 를 채운 뒤 복원합니다.
+        let (gh, gw, m) = (4usize, 6usize, 2usize);
+        let mut vals = Vec::with_capacity(gh * gw);
+        for mr in 0..gh / m {
+            for mc in 0..gw / m {
+                for i in 0..m {
+                    for j in 0..m {
+                        let r = mr * m + i;
+                        let c = mc * m + j;
+                        vals.push((r * 100 + c) as f32);
+                    }
+                }
+            }
+        }
+        let x = Tensor::from_vec(vals, (gh * gw, 1), &Device::Cpu)?;
+        let row_major = unshuffle_merge_grid(&x, 1, gh, gw, m)?.flatten_all()?.to_vec1::<f32>()?;
+        let expected: Vec<f32> = (0..gh).flat_map(|r| (0..gw).map(move |c| (r * 100 + c) as f32)).collect();
+        assert_eq!(row_major, expected);
         Ok(())
     }
 }

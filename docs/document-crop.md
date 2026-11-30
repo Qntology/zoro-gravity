@@ -110,10 +110,10 @@ logis-center 는 필드 이름 같은 문구를 텍스트 타워로 인코딩해
 | 단계 | 병렬 / 묶음 |
 | --- | --- |
 | 페이지 픽셀 계산 · 크롭 자르기 | CPU 병렬 |
-| SigLIP2 비전 | 격자가 같은 페이지를 8장씩 묶음 |
-| gocr 비전 | 격자가 같은 조각을 4,096 패치까지 묶음 |
+| `GravityOCR-KO` (`GLM-SigLiT`) 비전 계획 | 격자가 같은 페이지를 8장씩 묶음 (크롭 전용 별도 SigLIP2 모델 없음) |
+| `GravityOCR-KO` 비전 (인식) | 격자가 같은 조각을 4,096 패치까지 묶음 |
 | 패치 경쟁 · 크롭 NMS | 순차 (1 ms 미만) |
-| gocr 언어 | 조각 하나씩 |
+| `GravityOCR-KO` 언어 | 조각 하나씩 |
 
 설정별 비교입니다 (서식 16종 1장씩, 입력란은 표 프롬프트). 입력란을 일반 프롬프트로 읽으면 같은 시간에 78.2% 입니다.
 
@@ -140,24 +140,63 @@ logis-center 는 필드 이름 같은 문구를 텍스트 타워로 인코딩해
 - 명세의 문서당 185 ms 는 이 GPU 에서 나오지 않습니다.
 - 합성 글자로 잰 값입니다. 진정서의 손글씨는 궁서체를 흔들어 찍은 흉내라서 실제 악필 성능은 모릅니다.
 
-## 5. 다시 만들기
+## 5. `GravityOCR-KO` + `GLM-SigLiT` 증류 대체 및 V3.2 실측 비교
+
+원본 `trillionlabs/GravityOCR-KO` (BF16 → 로컬 스트리밍 Q8_0 GGUF + BF16 mmproj) CogViT 14×14 비전 인코더 위에 경량 2-레이어 Attention-Pool + Linear Head (`siglit_head.safetensors`, 5.55 MB) 를 증류하여 `SigLIP2` 를 완전히 대체했습니다.
+배포 저장소: [`Qntology/GravityOCR-KO-GLM-SigLiT`](https://huggingface.co/Qntology/GravityOCR-KO-GLM-SigLiT) (및 [`Qntology/GravityOCR-KO-gguf`](https://huggingface.co/Qntology/GravityOCR-KO-gguf)).
+
+### 5.1 헤드투헤드 벤치마크 (SigLIP2 vs `GravityOCR-KO + GLM-SigLiT` V3.2, RTX 3050 CUDA)
+
+| 수트 | 평가 항목 | SigLIP2 | `GravityOCR-KO` V3.2 | Δ |
+| --- | --- | --- | --- | --- |
+| Suite 1 Forms | CV LOO AUC | 0.9441 | **0.9736** | +0.0296 |
+| Suite 1 Forms | Held-out 64 AUC | 0.9695 | **0.9780** | +0.0085 |
+| Suite 2 P&ID Master (KO) | Match Acc / Margin | 1.0000 / 0.0661 | **1.0000 / 0.0797** | +0.0136 |
+| Suite 2b P&ID Master (EN) | Match Acc / Margin | 1.0000 / 0.1815 | **1.0000 / 0.2005** | +0.0190 |
+| Suite 3 Symbols (256p `mean_patch`) | Clean Acc / Neg FAR / Margin | 0.9950 / 0/60 / 0.0366 | **0.9950 (199/200) / 0/60 / 0.2503** | +0.2137 margin |
+| Suite 3 Symbols (64p `mean_patch`/`pooled`) | Clean Acc / Neg FAR / Margin | 0.9950 / 0/60 / 0.0410 | 0.9900 (198/200) / 0/60 / **0.4199** (`pooled` 수용 184/200) | +0.3789 margin |
+| Suite 4a Real FUNSD Test (EN) | Eval AUC | 0.8636 | **0.8915** | +0.0279 |
+| Suite 4b Real DocLayNet Val (EN) | Eval AUC | 0.8751 | **0.9128** | +0.0377 |
+| Suite 5 Diverse Eval (KO+EN Mix) | Eval AUC (draw / ind / biz) | 0.9569 (0.9353/0.9658/0.9584) | **0.9773** (**0.9715**/**0.9828**/**0.9743**) | +0.0204 |
+| Suite 5b Diverse Eval (Pure EN) | Eval AUC (draw / ind / biz) | 0.9620 (0.9623/0.9572/0.9629) | **0.9833** (**0.9772**/**0.9816**/**0.9845**) | +0.0213 |
+| Suite 6 V3 Education/Exam | Eval AUC | 0.9456 | **0.9525** | +0.0070 |
+| Suite 7 V3 Ranked Industrial | Overall / `building_mep` / `electrical` / `fire_safety` | 0.9816 / 0.9849 / **0.9805** (`λ=0.3`) / 0.9799 | **0.9860** / **0.9893** / 0.9800 (`λ=3.0`, **0.9832** at `λ=0.3`) / **0.9878** | +0.0045 overall |
+| Suite 8 V3 Med/Biz/Legal | Eval AUC | 0.9702 | **0.9878** | +0.0175 |
+
+### 5.2 다국어 제로샷 문구 현지화 (`eval-multilingual`, `mean_smooth` AUC)
+
+| 평가 수트 | KO (SigLIP2 → V3.2) | EN (SigLIP2 → V3.2) | EN-unseen (SigLIP2 → V3.2) | KO+EN-mix (SigLIP2 → V3.2) |
+| --- | --- | --- | --- | --- |
+| `forms_test` | 0.655 → **0.983** | 0.623 → **0.983** | 0.622 → **0.945** | 0.612 → **0.983** |
+| `diverse_eval/funsd` | 0.410 → **0.878** | 0.417 → **0.878** | 0.538 → **0.831** | 0.401 → **0.878** |
+| `diverse_eval/doclaynet` | 0.514 → **0.921** | 0.609 → **0.922** | 0.603 → **0.825** | 0.542 → **0.920** |
+| `diverse_eval/synth` | 0.658 → **0.985** | 0.662 → **0.985** | 0.663 → **0.918** | 0.633 → **0.984** |
+| `diverse_eval/synth_en` | 0.616 → **0.985** | 0.686 → **0.985** | 0.704 → **0.935** | 0.656 → **0.985** |
+| `exam_edu_eval` | 0.552 → **0.963** | 0.651 → **0.963** | 0.686 → **0.905** | 0.570 → **0.964** |
+| `ind_v3_eval` | 0.667 → **0.986** | 0.620 → **0.986** | 0.657 → **0.960** | 0.658 → **0.986** |
+| `biz_med_legal_eval` | 0.526 → **0.987** | 0.722 → **0.987** | 0.728 → **0.929** | 0.546 → **0.987** |
+
+## 6. 다시 만들기
 
 ```bat
-:: 합성 서식 (실제 개인정보 없음, out/ 은 저장소에 올라가지 않습니다)
+:: 합성 서식 · 다층 도메인 데이터 (실제 개인정보 없음, out/ 은 저장소에 올라가지 않습니다)
 python scripts\gen_sample_forms.py out\forms 12 7
 python scripts\gen_sample_forms.py out\forms_test 4 1234
+python scripts\gen_v3_domains.py
 
-:: 패치 특징 뽑기
-target-rocm\release\examples\siglip2_dump.exe grids out\forms 256 out\feat
-target-rocm\release\examples\siglip2_dump.exe grids out\forms_test 256 out\feat_test
+:: GravityOCR-KO + GLM-SigLiT 패치 특징 뽑기
+target\release\examples\gocr_siglit_dump.exe grids out\forms 384 assets\GravityOCR-KO\siglit_head.safetensors out\distill\v3_2_grids\forms
+target\release\examples\gocr_siglit_dump.exe grids out\forms_test 384 assets\GravityOCR-KO\siglit_head.safetensors out\distill\v3_2_grids\forms_test
 
-:: 시각 앵커 학습 · 평가 (GPU 불필요)
-python scripts\train_crop_probe.py out\feat out\forms %LOCALAPPDATA%\zorogravity\models\siglip2\crop_probe.bin out\feat_test out\forms_test out\loo
-target\release\examples\crop_eval.exe out\forms out\feat %LOCALAPPDATA%\zorogravity\models\siglip2\crop_probe.bin out\loo
+:: 다중 도메인 시각 앵커 학습 · 평가 (GPU 불필요, 총 351,000 패치)
+python scripts\train_crop_probe.py --max-patches 384 --feat out\distill\v3_2_grids\forms --forms out\forms ^
+  --extra-source out\exam_edu_train\manifest.json::out\distill\v3_2_grids\exam_edu_train out\biz_med_legal_train\manifest.json::out\distill\v3_2_grids\biz_med_legal_train out\diverse_train\funsd\manifest.json::out\distill\v3_2_grids\funsd_train out\diverse_train\doclaynet\manifest.json::out\distill\v3_2_grids\doclaynet_train out\diverse_train\synth\manifest.json::out\distill\v3_2_grids\synth_train out\diverse_train\synth_en\manifest.json::out\distill\v3_2_grids\synth_en_train ^
+  --test-feat out\distill\v3_2_grids\forms_test --test-forms out\forms_test ^
+  --out assets\GravityOCR-KO\crop_probe.bin %LOCALAPPDATA%\zorogravity\models\GravityOCR-KO\crop_probe.bin
+cargo run -p zorogravity-core --release --example crop_eval -- out\forms_test out\distill\v3_2_grids\forms_test assets\GravityOCR-KO\crop_probe.bin
 
 :: 계획을 그림으로 보기 · 페이지 끝까지 읽기
-target\release\examples\crop_view.exe 이미지.jpg 특징.bin %LOCALAPPDATA%\zorogravity\models\siglip2\crop_probe.bin 출력.png
-target-rocm\release\examples\read_page.exe 이미지.jpg 정답.json
+cargo run -p zorogravity-core --release --features cuda --example read_page -- out\forms_test\rent_application_0.jpg
 ```
 
 ## 6. 아직 없는 것

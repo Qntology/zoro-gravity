@@ -1,4 +1,4 @@
-//! 크롭 계획 평가: 합성 서식의 정답 상자로 놓친 내용과 줄어든 면적을 잽니다. `siglip2_dump` 가 뽑은 특징을 쓰므로 GPU 가 필요 없습니다.
+//! 크롭 계획 평가: 합성 서식의 정답 상자로 놓친 내용과 줄어든 면적을 잽니다. `gocr_siglit_dump` 가 뽑은 `GravityOCR-KO` 특징을 쓰므로 GPU 가 필요 없습니다.
 //!
 //!   crop_eval <서식 폴더> <특징 폴더> <앵커.bin | none> [앵커 폴더: 서식 종류별 교차 검증]
 //!
@@ -140,7 +140,9 @@ fn main() -> Result<()> {
         let deg = estimate_skew(&gray_of(&img));
         let straight = deskew(&img, deg);
         let ink = InkPage::new(&gray_of(&straight));
-        let grid = read_grid(&feats.join(format!("{stem}.p256.bin")), img.width(), img.height())?;
+        let f384 = feats.join(format!("{stem}.p384.bin"));
+        let feat_path = if f384.exists() { f384 } else { feats.join(format!("{stem}.p256.bin")) };
+        let grid = read_grid(&feat_path, img.width(), img.height())?;
         let loo = per_doc.map(|d| ProbeBank::from_file(&d.join(format!("crop_probe.{doc}.bin")))).transpose()?;
         let plan = match loo.as_ref().or(common.as_ref()) {
             Some(bank) => plan_page(&ink, &Scores::new(bank, &grid)?, &params),

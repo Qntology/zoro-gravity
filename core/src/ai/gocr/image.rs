@@ -99,6 +99,48 @@ pub fn prepare(img: &RgbImage, patch: usize, merge: usize) -> Result<PreparedIma
     patchify(&resize(img, nw as u32, nh as u32, FilterType::CatmullRom), patch, merge)
 }
 
+/// NaFlex 스타일의 짝수(`merge` 배수) 패치 격자 `(grid_h, grid_w)` 를 고릅니다.
+/// `grid_h * grid_w <= max_patches` 안에서 유효 패치 수를 최대화하면서 원본 종횡비를 유지합니다.
+pub fn naflex_even_grid(height: u32, width: u32, patch: usize, merge: usize, max_patches: usize) -> Result<(usize, usize)> {
+    if height == 0 || width == 0 {
+        bail!("빈 이미지입니다: {height}×{width}");
+    }
+    if patch == 0 || merge == 0 || max_patches < merge * merge {
+        bail!("잘못된 격자 인자: patch={patch}, merge={merge}, max_patches={max_patches}");
+    }
+    let budget = max_patches / (merge * merge);
+    let aspect = width as f64 / height as f64;
+    let mut best: Option<(f64, usize, usize)> = None;
+    for mr in 1..=budget {
+        let mc_ideal = mr as f64 * aspect;
+        let max_mc = (budget / mr).max(1);
+        for cand in [mc_ideal.floor() as usize, mc_ideal.ceil() as usize] {
+            let mc = cand.clamp(1, max_mc);
+            if mr * mc > budget {
+                continue;
+            }
+            let ratio_err = ((mr as f64 / mc as f64) * aspect).ln().abs();
+            let fill = (mr * mc) as f64 / budget as f64;
+            let score = fill - 0.5 * ratio_err;
+            if best.is_none_or(|b| score > b.0) {
+                best = Some((score, mr, mc));
+            }
+        }
+    }
+    let (_, mr, mc) = best.ok_or_else(|| anyhow::anyhow!("격자를 정할 수 없습니다: {height}×{width}, max={max_patches}"))?;
+    Ok((mr * merge, mc * merge))
+}
+
+/// 통짜 페이지나 심볼 크롭을 GLM-SigLiT 비전 스캔용 고정 상한(`max_patches`) 격자로 전처리합니다.
+pub fn prepare_for_grid(img: &RgbImage, patch: usize, merge: usize, max_patches: usize) -> Result<PreparedImage> {
+    let (grid_h, grid_w) = naflex_even_grid(img.height(), img.width(), patch, merge, max_patches)?;
+    let (rw, rh) = ((grid_w * patch) as u32, (grid_h * patch) as u32);
+    if (rw, rh) == img.dimensions() {
+        return patchify(img, patch, merge);
+    }
+    patchify(&resize(img, rw, rh, FilterType::Triangle), patch, merge)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +191,21 @@ mod tests {
         let at = |n: usize| ((out.patches[n * plen] * IMAGE_STD[0] + IMAGE_MEAN[0]) * 255.0).round() as u8;
         assert_eq!((0..8).map(at).collect::<Vec<_>>(), vec![0, 1, 4, 5, 2, 3, 6, 7]);
         assert!(patchify(&RgbImage::new(3, 4), 2, 2).is_err(), "배수가 아니면 거부");
+        Ok(())
+    }
+
+    #[test]
+    fn naflex_even_grid_respects_merge_budget_and_aspect_ratio() -> Result<()> {
+        for (h, w, max) in [(1754, 1240, 384), (1400, 2000, 384), (90, 90, 64), (1754, 1240, 256)] {
+            let (gh, gw) = naflex_even_grid(h, w, 14, 2, max)?;
+            assert!(gh % 2 == 0 && gw % 2 == 0, "{gh}×{gw}");
+            assert!(gh * gw <= max, "{gh}×{gw} > {max}");
+            let want = w as f64 / h as f64;
+            let got = gw as f64 / gh as f64;
+            assert!((want / got).max(got / want) < 1.35, "{h}×{w} -> {gh}×{gw}");
+        }
+        assert!(naflex_even_grid(0, 100, 14, 2, 384).is_err());
+        assert!(naflex_even_grid(100, 100, 14, 2, 2).is_err());
         Ok(())
     }
 }

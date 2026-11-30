@@ -95,7 +95,7 @@ impl Arch {
     fn name(self) -> &'static str {
         match self {
             Self::Zoro => "zoro",
-            Self::Gocr => "gocr",
+            Self::Gocr => "GravityOCR-KO",
             Self::Siglip2 => "siglip2",
         }
     }
@@ -775,7 +775,7 @@ fn head(pt: &Path, out: &Path) -> Result<()> {
 
 fn usage() -> ! {
     eprintln!(
-        "사용법:\n  zorogravity-gguf convert <모델 폴더> <q4|q8> <출력.gguf>\n  zorogravity-gguf verify  <모델 폴더> <파일.gguf> [보고서.json]\n  zorogravity-gguf auto    <모델 폴더>\n  zorogravity-gguf head    <jev_head.pt> <출력.safetensors>"
+        "사용법:\n  zorogravity-gguf prepare <모델 폴더>\n  zorogravity-gguf prepare-all [모델 루트]\n  zorogravity-gguf convert <모델 폴더> <q4|q8> <출력.gguf>\n  zorogravity-gguf verify  <모델 폴더> <파일.gguf> [보고서.json]\n  zorogravity-gguf auto    <모델 폴더>\n  zorogravity-gguf head    <jev_head.pt> <출력.safetensors>"
     );
     std::process::exit(2)
 }
@@ -783,6 +783,25 @@ fn usage() -> ! {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("prepare") if args.len() == 3 => {
+            let dir = Path::new(&args[2]);
+            let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("GravityOCR-KO");
+            let mut last = u64::MAX;
+            zorogravity_core::ai::prepare::prepare_model(dir, name, &mut |done, total, item| {
+                let pct = (done * 100 / total.max(1)).min(100);
+                if pct / 5 != last / 5 || pct == 100 {
+                    last = pct;
+                    println!("[{:>3}%] {}", pct, item);
+                }
+            })
+        }
+        Some("prepare-all") if args.len() == 2 || args.len() == 3 => {
+            let root = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(zorogravity_core::ai::model_store::models_dir);
+            zorogravity_core::ai::prepare::ensure_all(&root, &mut |m| println!("{m}"))
+        }
         Some("convert") if args.len() == 5 => {
             let quant = Quant::parse(&args[3])?;
             convert(Path::new(&args[2]), quant, Path::new(&args[4]))?.print();
