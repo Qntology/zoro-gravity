@@ -160,42 +160,28 @@ let engine = Engine::new(salt, AutomationPolicy::default(), Some(Box::new(model)
 
 ```
 zorogravity/
-├── Cargo.toml              워크스페이스 · 로컬 candle 포크 패치
-├── core/                   zorogravity-core: 엔진 코어 (Tauri 없이 테스트 가능)
-│   ├── src/
-│   │   ├── ai/             accel(장치 선택) · verify(커널 자가 검증) · weights(GGUF 에서 필요한 텐서만 읽기)
-│   │   │                   residency(가중치 상주 관리) · ocr(비전→언어 단계 전환) · jev_head · pointer(프로토콜)
-│   │   │                   attention(공용 주의 연산) · kv_turbo(KV 캐시 FP8) · speculative(자기 추측 디코딩) · tokenizer · gguf_model · document(문서 묶음 읽기)
-│   │   │                   zoro/(백본 · 글쓰기) · gocr/(문서 인식) · siglip2/(크롭: 타워, 잉크 분석, 패치 경쟁, 조각 계획)
-│   │   ├── state_machine/  gate0_router · gate1_formal · gate2_consistency
-│   │   │                   gate3_substantive · gate4_5_finalize · pipeline
-│   │   ├── decision.rs     판단 질문(사실·선택지)과 모델 인터페이스
-│   │   ├── drafting.rs     모델이 쓰는 초안 (민원 요약 · 소명 정규화 · 심사 의견)
-│   │   ├── factcheck.rs    글의 숫자 · 날짜를 원문과 대조
-│   │   ├── policy.rs       운영 모드 · 자동화 정책
-│   │   ├── verdict.rs      처분 코드 · 판정
-│   │   ├── case.rs         민원 입력 모델 (원문은 드롭 시 0 으로 덮음)
-│   │   ├── graph.rs        관계망 질의
-│   │   ├── lattice.rs      합성 관계망 · 공공 대장 조회
-│   │   ├── extract.rs      읽은 글자에서 서류 종류 · 항목 · 서명 뽑기, 대장으로 오독 보정
-│   │   ├── evidence.rs     서류 · 대장 · 입력을 맞춰 사실 채우기
-│   │   ├── forms.rs        키오스크 입력 검사
-│   │   ├── intake.rs       접수 · 창구 확인 · 공무원 처리
-│   │   ├── store.rs        4대 테이블 (메모리 구현)
-│   │   ├── audit.rs        감사 로그 (추가만 가능)
-│   │   └── privacy.rs      솔트 해시 · 누출 검사
-│   ├── examples/           zoro_probe · decide_probe · residency_check · weight_groups · pressure_probe
-│   │                       qmatmul_check · softmax_check · jev_head_probe · gocr_probe · siglip2_probe
-│   │                       read_page · read_eval · crop_eval · crop_view · layout_bench · siglip2_dump
-│   │                       automation_eval · jev_format_search · write_eval
-│   │                       matrix_eval(N:N 층별 평가) · case_read · case_extract(읽기 · 추출 평가)
-│   ├── fixtures/           synthetic_db.json(합성 관계망 · 대장) · scenarios.json(N:N 시나리오)
-│   └── tests/              governance.rs (명세 사례 엔드투엔드) · form_route.rs (양식 흐름) · matrix.rs (N:N)
-│                           real_models.rs (실제 모델 점검, --ignored)
+├── Cargo.toml              워크스페이스 · 공용 AI 라이브러리 + 샘플 앱 · candle 포크 패치
+├── crates/                 공용 AI 라이브러리 계층 (`blueprint-sandbox` 등 외부 저장소에서도 직접 참조)
+│   ├── zoro-cpu-kernels/   AVX-512 · AVX2+FMA · NEON · 스칼라 SIMD 커널
+│   ├── zoro-runtime/       accel · verify · weights · residency · attention · fused_attention · kv_turbo · speculative · tokenizer · trim · pyramid
+│   ├── zoro-model/         Zoro-1 백본(`zoro/`) · 멀티모달 비전 · `jev_head` · 도메인 독립 포인터(`pointer`) · `writer`
+│   ├── gravity-ocr/        GravityOCR / GravityOCR-KO (`gocr/` · `ocr`) · GLM-SigLiT / SigLIP2 (`siglip2/`)
+│   └── zorogravity-ai/     위 네 라이브러리를 하나로 묶는 통합 파사드 크레이트
+├── samples/govgraph/       샘플 앱 계층 (GovGraph 민원 심사)
+│   ├── core/               zorogravity-core: 5-Gate 민원 심사 · 공용 `zorogravity-ai` 연결 (`src/ai/{document,pointer,runtime}.rs`)
+│   │   ├── src/
+│   │   │   ├── ai/         공용 AI 라이브러리 재노출 + GovGraph 전용 `pointer` · `document` · `runtime`
+│   │   │   ├── state_machine/  gate0_router · gate1_formal · gate2_consistency · gate3_substantive · gate4_5_finalize · pipeline
+│   │   │   ├── decision.rs · drafting.rs · factcheck.rs · policy.rs · verdict.rs · case.rs · graph.rs · lattice.rs
+│   │   │   ├── extract.rs · evidence.rs · forms.rs · intake.rs · store.rs · audit.rs · privacy.rs · domain.rs · i18n.rs
+│   │   ├── examples/       zoro_probe · decide_probe · residency_check · weight_groups · pressure_probe · ocr_pipeline_bench ...
+│   │   ├── fixtures/       synthetic_db.json · scenarios.json
+│   │   └── tests/          governance.rs · form_route.rs · matrix.rs · real_models.rs
+│   └── app/                zorogravity-app: Tauri + React 민원 창구(키오스크 · 공무원 콘솔, `zorogravity-core` 연결)
 ├── tools/gguf-convert/     zorogravity-gguf: safetensors → GGUF (Q4_K · Q8_0, 비전 BF16), 정밀도 점검, jev_head 변환
 ├── tools/hwp-builder/      zorogravity-hwp: rhwp 로 내부결재용 · 민원인 교부용 HWP 생성
 ├── tools/model-settings/   zorogravity-models: 모델 폴더(AppData) · 다운로드 · 삭제
-├── app/                    Tauri + React 앱: 키오스크 · 공무원 콘솔 창, 모델 설정 화면
+├── assets/GravityOCR-KO/   번들 GLM-SigLiT 헤드(`siglit_head.safetensors`) · 프로브(`crop_probe.bin`) · 사전(`symbol_dict.bin`)
 ├── run/                    백엔드별 실행 스크립트 (windows · linux · macos)
 ├── scripts/                ROCm · CUDA 빌드 환경, 실행 스크립트 공용 부분, 평가 · 학습 스크립트
 ├── .github/                CI: cross-verify 워크플로와 보조 스크립트

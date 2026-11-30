@@ -24,6 +24,7 @@ pub const APP_DIR: &str = "zorogravity";
 pub const MODELS_DIR_ENV: &str = "ZOROGRAVITY_MODELS_DIR";
 pub const ZORO_MODEL: &str = "zoro";
 pub const GRAVITY_OCR_MODEL: &str = "GravityOCR-KO";
+pub const GRAVITY_OCR_BASE_MODEL: &str = "GravityOCR";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelFile {
@@ -50,7 +51,7 @@ impl ModelEntry {
     }
 }
 
-pub const CATALOG: [ModelEntry; 2] = [
+pub const CATALOG: [ModelEntry; 3] = [
     ModelEntry {
         name: ZORO_MODEL,
         label: "Zoro-1 판단 · 글쓰기",
@@ -99,6 +100,22 @@ pub const CATALOG: [ModelEntry; 2] = [
             file("bf16/tokenizer_config.json", 448),
             file("bf16/block_diffusion.json", 237),
             file("bf16/generation_config.json", 172),
+            file("bf16/chat_template.jinja", 4_606),
+        ],
+    },
+    ModelEntry {
+        name: GRAVITY_OCR_BASE_MODEL,
+        label: "GravityOCR 다국어 기반 OCR (선택 · Qntology/GravityOCR-gguf)",
+        license: "MIT",
+        repo: Some("trillionlabs/GravityOCR"),
+        files: &[
+            file("bf16/model.safetensors", 2_214_202_856),
+            file("bf16/config.json", 1_769),
+            file("bf16/processor_config.json", 1_334),
+            file("bf16/tokenizer.json", 6_838_959),
+            file("bf16/tokenizer_config.json", 369),
+            file("bf16/block_diffusion.json", 237),
+            file("bf16/generation_config.json", 173),
             file("bf16/chat_template.jinja", 4_606),
         ],
     },
@@ -299,7 +316,9 @@ mod tests {
     fn the_catalog_uses_upstream_originals_and_has_no_siglip2() {
         assert_eq!(entry("zoro").unwrap().repo, Some("trillionlabs/Zoro-1"));
         assert_eq!(entry("GravityOCR-KO").unwrap().repo, Some("trillionlabs/GravityOCR-KO"));
+        assert_eq!(entry("GravityOCR").unwrap().repo, Some("trillionlabs/GravityOCR"));
         assert_eq!(entry("gocr").unwrap().name, GRAVITY_OCR_MODEL);
+        assert_eq!(model_dir("GravityOCR"), models_dir().join("GravityOCR"));
         assert!(entry("siglip2").is_none());
         assert!(entry("없음").is_none());
         for e in CATALOG.iter() {

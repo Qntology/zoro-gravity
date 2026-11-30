@@ -4,19 +4,30 @@
 # 참고 구현: https://github.com/Qntology/logis-center (commerce/src-tauri 의 Cargo 설정 · accel 검증 로직)
 
 [workspace]
-members = ["core", "tools/gguf-convert", "tools/model-settings", "tools/hwp-builder", "app/src-tauri"]
+members = [
+    "crates/zoro-cpu-kernels",
+    "crates/zoro-runtime",
+    "crates/zoro-model",
+    "crates/gravity-ocr",
+    "crates/zorogravity-ai",
+    "samples/govgraph/core",
+    "tools/gguf-convert",
+    "tools/model-settings",
+    "tools/hwp-builder",
+    "samples/govgraph/app/src-tauri",
+]
 resolver = "2"
 
 [patch.crates-io]
-# 포크의 candle-core · candle-nn 으로 바꿉니다. GitHub 의 Qntology master 를 받습니다 (logis-center 와 같은 방식).
-# 로컬 워킹트리로 바꾸려면 git 줄을 주석 처리하고 아래 path 줄의 주석을 푸세요.
-candle-core = { git = "https://github.com/Qntology/candle-rocm-vulkan", branch = "master" }
-candle-nn = { git = "https://github.com/Qntology/candle-rocm-vulkan", branch = "master" }
-# candle-core = { path = "../candle-rocm-vulkan/candle-core" }
-# candle-nn = { path = "../candle-rocm-vulkan/candle-nn" }
+# 포크의 candle-core · candle-nn 으로 바꿉니다. Qntology/candle-rocm-vulkan 통합 핀을 사용합니다.
+candle-core = { git = "https://github.com/Qntology/candle-rocm-vulkan", rev = "f73415d4d149d7949e8a6a94911af670e4e10f7f" }
+candle-nn = { git = "https://github.com/Qntology/candle-rocm-vulkan", rev = "f73415d4d149d7949e8a6a94911af670e4e10f7f" }
 
 [profile.dev]
+debug = 0
 incremental = true
+[profile.dev.package.zoro-cpu-kernels]
+opt-level = 3
 [profile.dev.package.candle-core]
 opt-level = 3
 [profile.dev.package.candle-nn]

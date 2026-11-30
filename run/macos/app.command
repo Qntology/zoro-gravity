@@ -4,6 +4,6 @@
 set -e
 cd "$(dirname "$0")/../.."
 export CARGO_TARGET_DIR="$PWD/target-metal"
-cd app
+cd samples/govgraph/app
 npm install
 exec npx tauri dev --release --no-watch --features metal -- --no-default-features
