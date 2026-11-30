@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Window};
 use zorogravity_core::ai::accel;
 use zorogravity_core::ai::document::DocumentReader;
 use zorogravity_core::case::Category;
-use zorogravity_core::drafting::DEPARTMENTS;
+use zorogravity_core::domain::{DomainProfile, WorkspaceDomain};
 use zorogravity_core::extract::{extract, PageText};
 use zorogravity_core::forms;
 use zorogravity_core::intake::{self, Checklist, CounterInput, DeskAction, DeskError, IntakeItem, IntakeStatus, KioskStatus, SubmitError};
@@ -38,6 +38,7 @@ const KIOSK: &str = "kiosk";
 
 /// 창구 하나의 상태. 엔진은 접수된 건의 세션을 들고 있습니다.
 struct Desk {
+    domain: Mutex<WorkspaceDomain>,
     engine: Mutex<Engine>,
     /// 합성 관계망 · 대장 (docs/synthetic-data.md)
     db: Lattice,
@@ -337,12 +338,22 @@ fn download_model(window: Window, app: AppHandle, jobs: State<'_, Jobs>, model_n
     }
     std::thread::spawn(move || {
         let state = app.state::<Jobs>();
-        let result = download(model.name, &mut |p| {
+        let emit_progress = |percent: u32, message: String| {
             if let Some(job) = state.lock().get_mut(model.name) {
-                job.percent = p.percent;
-                job.message = p.message.clone();
+                job.percent = percent;
+                job.message = message.clone();
             }
-            let _ = app.emit_to(OFFICER, "download_progress", json!({ "model": model.name, "percent": p.percent, "message": p.message }));
+            let _ = app.emit_to(OFFICER, "download_progress", json!({ "model": model.name, "percent": percent, "message": message }));
+        };
+        let result = download(model.name, &mut |p| {
+            emit_progress((p.percent * 4) / 5, p.message);
+        })
+        .and_then(|()| {
+            let dir = zorogravity_models::model_dir(model.name);
+            zorogravity_core::ai::prepare::prepare_model(&dir, model.name, &mut |done, total, item| {
+                let pct = 80 + ((done.saturating_mul(20)) / total.max(1)).min(20) as u32;
+                emit_progress(pct, format!("변환 중: {item}"));
+            })
         });
         let error = result.err().map(|e| format!("{e:#}"));
         if let Some(job) = state.lock().get_mut(model.name) {
@@ -384,6 +395,49 @@ fn delete_all_models(window: Window, app: AppHandle, jobs: State<'_, Jobs>) -> R
     officer_only(&window)?;
     let names: Vec<&'static str> = CATALOG.iter().map(|e| e.name).collect();
     delete_models(&app, &jobs, &names)
+}
+
+#[derive(Debug, Serialize)]
+struct DomainChoiceDto {
+    domain: WorkspaceDomain,
+    key: &'static str,
+    label: &'static str,
+    icon: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct DomainDto {
+    #[serde(flatten)]
+    profile: DomainProfile,
+    domains: Vec<DomainChoiceDto>,
+}
+
+fn domain_dto(mode: WorkspaceDomain) -> DomainDto {
+    DomainDto {
+        profile: mode.profile(),
+        domains: WorkspaceDomain::ALL
+            .into_iter()
+            .map(|d| DomainChoiceDto { domain: d, key: d.key(), label: d.label(), icon: d.icon() })
+            .collect(),
+    }
+}
+
+/// 현재 도메인 프로필을 돌려줍니다 (공무원 · 키오스크 창 모두 사용).
+#[tauri::command]
+fn get_domain(desk: State<'_, Desk>) -> DomainDto {
+    let mode = *desk.domain.lock().unwrap_or_else(|p| p.into_inner());
+    domain_dto(mode)
+}
+
+/// 도메인 모드를 바꿉니다 (공무원 창 전용). 키오스크와 콘솔 양쪽에 알립니다.
+#[tauri::command]
+fn set_domain(window: Window, app: AppHandle, desk: State<'_, Desk>, domain: String) -> Result<DomainDto, String> {
+    officer_only(&window)?;
+    let next = WorkspaceDomain::from_key(&domain).ok_or_else(|| format!("지원하지 않는 도메인입니다: {domain}"))?;
+    *desk.domain.lock().unwrap_or_else(|p| p.into_inner()) = next;
+    let dto = domain_dto(next);
+    let _ = app.emit("domain_changed", &dto);
+    Ok(dto)
 }
 
 /// 키오스크가 시작할 때 묻습니다. 준비 여부만 돌려줍니다.
@@ -584,6 +638,14 @@ fn intake_detail(window: Window, desk: State<'_, Desk>, receipt_no: String) -> R
     let d = intake::intake_detail(&engine, &receipt_no).map_err(|e| e.to_string())?;
     let kind = if d.item.category == Some(Category::Grievance) { "grievance" } else { "confirm" };
     let category_label = d.item.category.map(forms::label).unwrap_or("");
+    let departments = desk
+        .domain
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .departments()
+        .into_iter()
+        .map(|(name, description)| DepartmentDto { name, description })
+        .collect();
     Ok(IntakeDetailDto {
         row: intake_row(d.item),
         kind,
@@ -604,7 +666,7 @@ fn intake_detail(window: Window, desk: State<'_, Desk>, receipt_no: String) -> R
         verified_sum: d.verified_sum,
         needs: d.needs,
         summary: d.summary.map(|s| SummaryDto { gist: s.gist, demand: s.demand, department: s.department, verified: s.verified, problems: s.problems }),
-        departments: DEPARTMENTS.iter().map(|(name, description)| DepartmentDto { name, description }).collect(),
+        departments,
     })
 }
 
@@ -762,7 +824,9 @@ fn load_models(app: AppHandle) {
 
 pub fn run() {
     let salt: Vec<u8> = (0..8).flat_map(|_| random_u32().to_le_bytes()).collect();
+    let start_domain = std::env::var("ZOROGRAVITY_DOMAIN").ok().and_then(|k| WorkspaceDomain::from_key(&k)).unwrap_or_default();
     let desk = Desk {
+        domain: Mutex::new(start_domain),
         engine: Mutex::new(Engine::new(&salt, AutomationPolicy::default(), None)),
         db: Lattice::embedded().expect("합성 DB 를 읽을 수 없습니다"),
         gpu: Mutex::new(()),
@@ -787,6 +851,8 @@ pub fn run() {
             download_model,
             delete_model,
             delete_all_models,
+            get_domain,
+            set_domain,
             kiosk_ready,
             kiosk_reset,
             scan_documents,

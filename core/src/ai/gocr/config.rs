@@ -45,14 +45,14 @@ fn json_u32(v: &serde_json::Value, key: &str) -> Result<u32> {
 impl GocrConfig {
     pub fn from_file(file: &WeightFile) -> Result<Self> {
         let arch = file.meta_str("general.architecture")?;
-        if arch != "gocr" {
-            bail!("gocr GGUF 가 아닙니다: general.architecture={arch}");
+        if !matches!(arch, "GravityOCR-KO" | "gocr") {
+            bail!("GravityOCR-KO GGUF 가 아닙니다: general.architecture={arch}");
         }
         let json: serde_json::Value =
             serde_json::from_str(file.meta_str("zorogravity.source_config_json")?).context("zorogravity.source_config_json 이 JSON 이 아닙니다")?;
         let text = &json["text_config"];
         let vision = &json["vision_config"];
-        let n = |key: &str| file.meta_usize(&format!("gocr.{key}"));
+        let n = |key: &str| file.meta_usize(&format!("{arch}.{key}"));
         let sections = text["rope_parameters"]["mrope_section"]
             .as_array()
             .filter(|a| a.len() == 3)
@@ -73,8 +73,8 @@ impl GocrConfig {
             n_heads: n("attention.head_count")?,
             n_kv_heads: n("attention.head_count_kv")?,
             head_dim: n("attention.key_length")?,
-            rms_eps: file.meta_f64("gocr.attention.layer_norm_rms_epsilon")? as f32,
-            rope_theta: file.meta_f64("gocr.rope.freq_base")?,
+            rms_eps: file.meta_f64(&format!("{arch}.attention.layer_norm_rms_epsilon"))? as f32,
+            rope_theta: file.meta_f64(&format!("{arch}.rope.freq_base"))?,
             rope_sections: [section(0)?, section(1)?, section(2)?],
             v_depth: json_usize(vision, "depth")?,
             v_hidden: json_usize(vision, "hidden_size")?,

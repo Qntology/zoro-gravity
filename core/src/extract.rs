@@ -5,6 +5,7 @@
 //! 값을 고치는 경우는 하나뿐입니다. 합성 대장에 비슷한 값이 하나만 있으면 그 값으로 바꿉니다 (`correct`).
 //! 대장이 값을 확인해 주면 `low` 에서도 뺍니다. 무작위 오독이 대장의 값과 맞을 일은 드물기 때문입니다.
 
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::ai::document::PageReading;
@@ -380,7 +381,90 @@ const FORMS: &[Form] = &[
         ],
         signed: true, statement: true,
     },
-    Form { kind: "세금계산서", titles: &["세금계산서"], category: Some(Category::Subsidy), sections: &[], fields: &[], signed: false, statement: false },
+    Form { kind: "세금계산서", titles: &["세금계산서", "전자세금계산서", "taxinvoice"], category: Some(Category::Subsidy), sections: &[], fields: &[
+        field("org_name", "공급자", None, &["공급자", "상호", "issuer"], Shape::Text, false),
+        field("claimed_total", "합계금액", None, &["합계금액", "총금액", "totalamount"], Shape::Money, false),
+    ], signed: false, statement: false },
+    Form { kind: "견적서", titles: &["견적서", "물품구매견적서", "quotation"], category: Some(Category::Subsidy), sections: &[], fields: &[
+        field("org_name", "공급자", None, &["공급자", "상호", "업체명"], Shape::Text, false),
+        field("claimed_total", "합계금액", None, &["합계금액", "견적금액", "총액"], Shape::Money, false),
+    ], signed: true, statement: false },
+    // 교육 · 평가 (교사 · 학생)
+    Form {
+        kind: "시험문제지",
+        titles: &["시험문제지", "평가문제지", "학업평가문제지", "중간고사", "기말고사", "모의고사", "examinationpaper", "exampaper"],
+        category: Some(Category::Welfare),
+        sections: &[],
+        fields: &[
+            field("subject", "과목", None, &["과목", "영역", "교과목", "subject"], Shape::Text, false),
+            field("name", "학생 성명", None, &["성명", "이름", "student"], Shape::Text, false),
+            field("student_id", "학번", None, &["학번", "수험번호", "번호", "seatid"], Shape::Text, false),
+            field("score", "점수", None, &["점수", "득점", "score"], Shape::Area, false),
+        ],
+        signed: true, statement: false,
+    },
+    Form {
+        kind: "답안지",
+        titles: &["omr답안지", "답안지", "answersheet"],
+        category: Some(Category::Welfare),
+        sections: &[],
+        fields: &[
+            field("name", "성명", None, &["성명", "이름", "student"], Shape::Text, false),
+            field("student_id", "수험번호", None, &["수험번호", "학번", "candidateid"], Shape::Text, false),
+            field("subject", "과목", None, &["과목", "subject"], Shape::Text, false),
+            field("score", "점수", None, &["점수", "득점", "score"], Shape::Area, false),
+        ],
+        signed: true, statement: false,
+    },
+    Form {
+        kind: "성적표",
+        titles: &["성적통지표", "성적표", "학업성취도성적통지표", "gradereport"],
+        category: Some(Category::Cert),
+        sections: &[],
+        fields: &[
+            field("name", "성명", None, &["성명", "studentname"], Shape::Text, true),
+            field("student_id", "수험번호", None, &["수험번호", "학번", "candidateid"], Shape::Text, false),
+            field("total_score", "총점", None, &["총점", "totalscore"], Shape::Area, false),
+        ],
+        signed: true, statement: false,
+    },
+    // 의료 · 실손보험
+    Form {
+        kind: "진단서",
+        titles: &["진단서", "소견서", "medicalcertificate"],
+        category: Some(Category::Welfare),
+        sections: &[],
+        fields: &[
+            field("name", "환자 성명", None, &["성명", "환자성명", "patient"], Shape::Name, true),
+            field("birth", "생년월일", None, &["생년월일", "주민번호"], Shape::Birth, false),
+            field("hospital", "의료기관", None, &["의료기관", "병원명", "hospital"], Shape::Text, false),
+            field("diagnosis_code", "상병코드", None, &["상병코드", "질병분류기호", "icd10"], Shape::Text, false),
+        ],
+        signed: true, statement: false,
+    },
+    Form {
+        kind: "처방전",
+        titles: &["처방전", "전자처방전", "prescription"],
+        category: Some(Category::Subsidy),
+        sections: &[],
+        fields: &[
+            field("name", "환자 성명", None, &["성명", "환자성명", "patient"], Shape::Name, false),
+            field("hospital", "의료기관", None, &["의료기관", "병원명"], Shape::Text, false),
+        ],
+        signed: true, statement: false,
+    },
+    Form {
+        kind: "진료비영수증",
+        titles: &["진료비계산서", "진료비영수증", "병원비영수증", "hospitalbillingstatement"],
+        category: Some(Category::Subsidy),
+        sections: &[],
+        fields: &[
+            field("name", "환자 성명", None, &["성명", "환자성명", "patient"], Shape::Name, false),
+            field("hospital", "의료기관", None, &["의료기관", "병원명", "hospital"], Shape::Text, false),
+            field("claimed_total", "납부금액", None, &["납부금액", "본인부담금", "합계", "총진료비"], Shape::Money, true),
+        ],
+        signed: false, statement: false,
+    },
     Form {
         kind: "통장사본",
         titles: &["보통예금통장"],
@@ -452,13 +536,26 @@ fn classify(rows: &[Row]) -> Option<&'static Form> {
     let tries = |row: &Row, tolerance: usize| -> Option<&'static Form> {
         let line = squeeze(&row.cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(""));
         let text: Vec<char> = line.chars().collect();
-        FORMS.iter().find(|f| {
-            f.titles.iter().any(|t| {
-                let want: Vec<char> = t.chars().collect();
-                let allowed = if want.len() >= 5 { tolerance } else { 0 };
-                text.len() <= want.len() + 16 && best_distance(&want, &text) <= allowed
+        let max_extra = if row.title { 40 } else { 16 };
+        FORMS
+            .iter()
+            .filter_map(|f| {
+                f.titles
+                    .iter()
+                    .filter_map(|t| {
+                        let want: Vec<char> = t.chars().collect();
+                        let allowed = if want.len() >= 5 { tolerance } else { 0 };
+                        if text.len() > want.len() + max_extra {
+                            return None;
+                        }
+                        let dist = best_distance(&want, &text);
+                        (dist <= allowed).then_some((dist, usize::MAX - want.len()))
+                    })
+                    .min()
+                    .map(|score| (score, f))
             })
-        })
+            .min_by_key(|(score, _)| *score)
+            .map(|(_, f)| f)
     };
     let titled = rows.iter().filter(|r| r.title).find_map(|r| tries(r, 2));
     titled.or_else(|| rows.iter().take(8).find_map(|r| tries(r, 1)))
@@ -670,6 +767,104 @@ fn looks_like_address(line: &str) -> bool {
     line.chars().any(|c| c.is_ascii_digit()) && ["특별시", "광역시", "도 ", "시 ", "구 "].iter().any(|w| line.contains(w))
 }
 
+/// 시험 문제지에서 뽑은 문항 하나
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExamQuestion {
+    pub number: u32,
+    pub stem: String,
+    pub points: Option<u32>,
+    pub choices: Vec<String>,
+}
+
+fn parse_question_head(line: &str) -> Option<(u32, &str)> {
+    let t = line.trim();
+    let s = t.strip_prefix("문").map(str::trim_start).unwrap_or(t);
+    let digits_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 || digits_len > 2 {
+        return None;
+    }
+    let num: u32 = s[..digits_len].parse().ok()?;
+    let rest = s[digits_len..].trim_start();
+    if !(1..=50).contains(&num) || !(rest.starts_with('.') || rest.starts_with(')')) {
+        return None;
+    }
+    Some((num, rest[1..].trim()))
+}
+
+fn extract_points(line: &str) -> Option<u32> {
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        let mut rest = line;
+        while let Some(i) = rest.find(open) {
+            let after = &rest[i + 1..];
+            if let Some(j) = after.find(close) {
+                let inner = after[..j].trim();
+                let digits: String = inner.chars().take_while(char::is_ascii_digit).collect();
+                let tail = inner[digits.len()..].trim().to_ascii_lowercase();
+                if !digits.is_empty() && (tail.starts_with("점") || tail.starts_with("pt")) {
+                    if let Ok(p) = digits.parse::<u32>() {
+                        return Some(p);
+                    }
+                }
+            }
+            rest = after;
+        }
+    }
+    None
+}
+
+fn split_choices(line: &str) -> Vec<String> {
+    let markers = ['①', '②', '③', '④', '⑤'];
+    if line.chars().any(|c| markers.contains(&c)) {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        for ch in line.chars() {
+            if markers.contains(&ch) {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
+                cur = String::from(ch);
+            } else if !cur.is_empty() {
+                cur.push(ch);
+            }
+        }
+        if !cur.trim().is_empty() {
+            out.push(cur.trim().to_string());
+        }
+        return out;
+    }
+    for tag in ["(A)", "(B)", "(C)", "(D)", "(E)"] {
+        if line.trim_start().starts_with(tag) {
+            return vec![line.trim().to_string()];
+        }
+    }
+    Vec::new()
+}
+
+/// 시험 문제지의 행에서 번호가 붙은 문항 · 배점 · 보기를 구조화해 뽑습니다.
+fn extract_exam_questions(rows: &[Row]) -> (Vec<ExamQuestion>, Vec<u32>) {
+    let mut questions: Vec<ExamQuestion> = Vec::new();
+    let mut low_q: Vec<u32> = Vec::new();
+    for row in rows.iter().filter(|r| !r.title) {
+        let line = row.cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" ");
+        let min_conf = row.cells.iter().map(|c| c.conf).fold(1.0f32, f32::min);
+        if let Some((num, body)) = parse_question_head(&line) {
+            let pts = extract_points(&line);
+            if min_conf < LOW_CONF || body.is_empty() {
+                low_q.push(num);
+            }
+            questions.push(ExamQuestion { number: num, stem: body.to_string(), points: pts, choices: Vec::new() });
+            continue;
+        }
+        let choices = split_choices(&line);
+        if !choices.is_empty() {
+            if let Some(last) = questions.last_mut() {
+                last.choices.extend(choices);
+            }
+        }
+    }
+    (questions, low_q)
+}
+
 /// 진정서: 진정인 줄에서 이름과 연락처를, 작성일 앞까지를 본문으로 봅니다.
 fn petition(rows: &[Row], fields: &mut Map<String, Value>, low: &mut Vec<String>) {
     let mut body: Vec<&str> = Vec::new();
@@ -734,6 +929,22 @@ fn read_form(form: &Form, rows: &[Row]) -> (Map<String, Value>, Vec<String>) {
         "건축물대장" => put(&mut fields, &mut low, "violation", "위반건축물 표기", violation(rows), false),
         "위생교육필증" | "소방안전필증" => put(&mut fields, &mut low, "issued", "발급일", last_date(rows), true),
         "위임장" => put(&mut fields, &mut low, "poa_date", "작성일", last_date(rows), true),
+        "세금계산서" | "견적서" | "진단서" | "처방전" | "진료비영수증" | "성적표" => {
+            put(&mut fields, &mut low, "issued", "발행일", last_date(rows), false);
+        }
+        "시험문제지" | "답안지" => {
+            put(&mut fields, &mut low, "issued", "시행일", last_date(rows), false);
+            let (questions, low_q) = extract_exam_questions(rows);
+            if !questions.is_empty() {
+                let total_points: u32 = questions.iter().filter_map(|q| q.points).sum();
+                fields.insert("question_count".into(), json!(questions.len()));
+                fields.insert("total_points".into(), json!(total_points));
+                fields.insert("questions".into(), json!(questions));
+            }
+            for qn in low_q {
+                low.push(format!("문항 {qn}"));
+            }
+        }
         "진정서" => petition(rows, &mut fields, &mut low),
         ID_CARD => {
             let (name, birth, names) = id_card(rows);
@@ -921,17 +1132,36 @@ fn prefill(category: Option<Category>, docs: &[Found]) -> Value {
     let cards: Vec<&Found> = docs.iter().filter(|d| d.kind == ID_CARD).collect();
     // 위임장이 있으면 대리인의 신분증이 신청인의 것입니다.
     let card = cards.iter().find(|c| agent.is_some() && c.text("name") == agent).or(cards.iter().find(|c| principal.is_none() || c.text("name") != principal)).copied();
-    copy("applicant_name", card.and_then(|c| c.fields.get("name")).or(field("신청서", "name")).or(field("영업신고서", "name")).or(field("위임장", "agent_name")).or(field("진정서", "name")));
-    copy("applicant_birth", card.and_then(|c| c.fields.get("birth")).or(field("신청서", "birth")).or(field("영업신고서", "birth")).or(field("위임장", "agent_birth")));
+    copy(
+        "applicant_name",
+        card.and_then(|c| c.fields.get("name"))
+            .or(field("신청서", "name"))
+            .or(field("영업신고서", "name"))
+            .or(field("위임장", "agent_name"))
+            .or(field("진정서", "name"))
+            .or(field("시험문제지", "name"))
+            .or(field("답안지", "name"))
+            .or(field("성적표", "name"))
+            .or(field("진단서", "name"))
+            .or(field("진료비영수증", "name")),
+    );
+    copy(
+        "applicant_birth",
+        card.and_then(|c| c.fields.get("birth"))
+            .or(field("신청서", "birth"))
+            .or(field("영업신고서", "birth"))
+            .or(field("위임장", "agent_birth"))
+            .or(field("진단서", "birth")),
+    );
     match category {
         Some(Category::Welfare) => {
-            copy("applied_rent", field("신청서", "applied_rent"));
-            copy("handwritten_account", field("신청서", "account").or(field("이체내역서", "printed_account")));
+            copy("applied_rent", field("신청서", "applied_rent").or(field("시험문제지", "score")).or(field("답안지", "score")));
+            copy("handwritten_account", field("신청서", "account").or(field("이체내역서", "printed_account")).or(field("시험문제지", "student_id")));
         }
         Some(Category::Subsidy) => {
-            copy("org_name", field("정산총괄표", "org_name"));
-            copy("program", field("정산총괄표", "program"));
-            copy("claimed_total", field("정산총괄표", "claimed_total"));
+            copy("org_name", field("정산총괄표", "org_name").or(field("세금계산서", "org_name")).or(field("견적서", "org_name")).or(field("진료비영수증", "hospital")));
+            copy("program", field("정산총괄표", "program").or(field("시험문제지", "subject")));
+            copy("claimed_total", field("정산총괄표", "claimed_total").or(field("세금계산서", "claimed_total")).or(field("견적서", "claimed_total")).or(field("진료비영수증", "claimed_total")));
         }
         Some(Category::Permit) => {
             copy("business_name", field("영업신고서", "business_name"));
@@ -1246,5 +1476,42 @@ mod tests {
         assert_eq!(d.text("name"), Some("오서연"));
         assert_eq!(d.text("contact"), Some("010-2345-6789"));
         assert_eq!(d.text("text"), Some("공사 소음이 이어집니다. 방음벽을 설치해 주시기 바랍니다."));
+    }
+
+    #[test]
+    fn an_exam_paper_extracts_student_info_questions_points_and_choices() {
+        let mut low_q = crop(false, "2. 다음 식의 극한값을 구하시오. [4점]");
+        low_q.bbox = [100, 360, 900, 410];
+        low_q.confs = vec![0.4; low_q.text.chars().count()];
+        let crops = vec![
+            crop(true, "2026학년도 평가 시험 문제지 - 수학 영역"),
+            PageCrop { bbox: [100, 180, 900, 230], ..crop(false, "<table><tr><td>과목</td><td>미적분</td><td>성명</td><td>김하늘</td><td>학번</td><td>203-14</td></tr></table>") },
+            PageCrop { bbox: [100, 250, 900, 300], ..crop(false, "1. 함수 f(x)의 도함수 값으로 옳은 것은? [3점]") },
+            PageCrop { bbox: [100, 305, 900, 345], ..crop(false, "① 2  ② 4  ③ 6  ④ 8  ⑤ 10") },
+            low_q,
+            PageCrop { bbox: [100, 420, 900, 460], ..crop(false, "① 1  ② 3") },
+        ];
+        let d = read_page(&page("exam", crops)).unwrap();
+        assert_eq!(d.kind, "시험문제지");
+        assert_eq!(d.text("subject"), Some("미적분"));
+        assert_eq!(d.text("name"), Some("김하늘"));
+        assert_eq!(d.text("student_id"), Some("203-14"));
+        assert_eq!(d.fields["question_count"], 2);
+        assert_eq!(d.fields["total_points"], 7);
+        assert_eq!(d.fields["questions"][0]["choices"].as_array().unwrap().len(), 5);
+        assert!(d.low.iter().any(|l| l == "문항 2"), "{:?}", d.low);
+    }
+
+    #[test]
+    fn medical_and_enterprise_documents_classify_and_prefill() {
+        let med = page("m", vec![crop(true, "진료비 계산서 · 영수증"), crop(false, "<table><tr><td>환자성명</td><td>박영희</td></tr><tr><td>납부금액</td><td>150,000원</td></tr></table>")]);
+        let tax = page("t", vec![crop(true, "전자세금계산서"), crop(false, "<table><tr><td>공급자</td><td>마을공동체협의회</td></tr><tr><td>합계금액</td><td>320,000원</td></tr></table>")]);
+        let mdoc = read_page(&med).unwrap();
+        assert_eq!(mdoc.kind, "진료비영수증");
+        assert_eq!(mdoc.text("claimed_total"), Some("150000"));
+        let ext = extract(&[tax], &db());
+        assert_eq!(ext.category, Some(Category::Subsidy));
+        assert_eq!(ext.prefill["org_name"], "마을공동체협의회");
+        assert_eq!(ext.prefill["claimed_total"], "320000");
     }
 }

@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
-import { CategoryKey, CategorySchema, EXCUSES, Field, SCHEMAS, schemaOf } from "./formSchemas";
+import type { DomainProfile, WorkspaceDomain } from "./domain";
+import { CategoryKey, CategorySchema, EXCUSES, Field, schemasFor, schemaOf } from "./formSchemas";
 import { SignaturePad, SignatureStats } from "./SignaturePad";
 
 const STEPS = ["서류 넣기", "내용 확인", "결과"];
@@ -40,6 +41,7 @@ const STEP_OF: Record<Phase, number> = { start: 0, scanning: 0, pick: 0, form: 1
 /** 민원인 화면. 서류를 넣으면 내용을 채워 주고, 돌아오는 것은 접수 번호와 교부 문서뿐입니다. 내부 정보는 받지 않습니다. */
 export function KioskView() {
   const [ready, setReady] = useState<boolean | null>(null);
+  const [domainInfo, setDomainInfo] = useState<DomainProfile | null>(null);
   const [phase, setPhase] = useState<Phase>("start");
   const [schema, setSchema] = useState<CategorySchema | null>(null);
   const [docs, setDocs] = useState<ScanDoc[]>([]);
@@ -63,7 +65,9 @@ export function KioskView() {
 
   useEffect(() => {
     invoke<boolean>("kiosk_ready").then(setReady);
+    invoke<DomainProfile>("get_domain").then(setDomainInfo).catch(() => {});
     const stopState = listen<{ ready: boolean }>("kiosk_state", (e) => setReady(e.payload.ready));
+    const stopDomain = listen<DomainProfile>("domain_changed", (e) => setDomainInfo(e.payload));
     // 공무원이 끝내면 교부 문서가 옵니다.
     const stopCase = listen<{ receipt_no: string; notice: string }>("case_update", (e) => {
       if (e.payload.receipt_no !== receiptRef.current) return;
@@ -72,6 +76,7 @@ export function KioskView() {
     });
     return () => {
       void stopState.then((f) => f());
+      void stopDomain.then((f) => f());
       void stopCase.then((f) => f());
     };
   }, []);
@@ -129,10 +134,11 @@ export function KioskView() {
       setPrefill((p) => ({ ...p, ...reply.prefill }));
       setValues((v) => ({ ...reply.prefill, ...v }));
       setUnknownPages((n) => n + reply.unknown_pages);
+      const activeDomain: WorkspaceDomain = domainInfo?.domain ?? "civil";
       if (schema) {
         setPhase("form");
       } else if (reply.category) {
-        setSchema(schemaOf(reply.category));
+        setSchema(schemaOf(reply.category, activeDomain));
         setPhase("form");
       } else {
         setPhase("pick");
@@ -205,9 +211,14 @@ export function KioskView() {
 
   const missing = schema ? firstMissing(schema, values, needsConsent && !consent, needsSign && !sig) : null;
 
+  const activeDomain: WorkspaceDomain = domainInfo?.domain ?? "civil";
+  const domainSchemas = schemasFor(activeDomain);
+
   return (
     <main className="kiosk">
-      <header className="kiosk-header">스마트 민원 창구</header>
+      <header className="kiosk-header">
+        {domainInfo?.icon ?? "🏛️"} {domainInfo?.kiosk_title ?? "스마트 민원 창구"}
+      </header>
       <ol className="steps">
         {STEPS.map((step, i) => (
           <li key={step} className={ready && i === STEP_OF[phase] ? "active" : undefined}>
@@ -223,7 +234,7 @@ export function KioskView() {
         </section>
       ) : phase === "start" ? (
         <section className="kiosk-card start">
-          <h2>민원 서류나 신분증을 스캐너에 넣어 주세요</h2>
+          <h2>{domainInfo?.kiosk_prompt ?? "민원 서류나 신분증을 스캐너에 넣어 주세요"}</h2>
           <p className="lead">서류를 읽어 내용을 채워 드립니다. 서류가 없어도 신청할 수 있습니다.</p>
           {error && <p className="error">{error}</p>}
           <div className="start-actions">
@@ -243,9 +254,9 @@ export function KioskView() {
         </section>
       ) : phase === "pick" ? (
         <section className="kiosk-card">
-          <h2>어떤 민원인가요?</h2>
+          <h2>어떤 업무인가요?</h2>
           <div className="choices">
-            {SCHEMAS.map((c) => (
+            {domainSchemas.map((c) => (
               <button
                 key={c.key}
                 id={`pick-${c.key}`}

@@ -1,4 +1,4 @@
-//! 페이지를 끝까지 읽어 봅니다: 기울기 보정 → SigLIP2 크롭 계획 → gocr.
+//! 페이지를 끝까지 읽어 봅니다: 기울기 보정 → GravityOCR-KO GLM-SigLiT 크롭 계획 → GravityOCR-KO 인식.
 //!
 //!   read_page <이미지> [정답.json]
 //!
@@ -31,7 +31,7 @@ fn main() -> Result<()> {
         r.plan.kept_area(),
         r.plan.crops.iter().map(|c| c.patches()).sum::<u32>()
     );
-    println!("시간: 배치 {:.0} ms · SigLIP2 {:.0} ms · OCR {:.0} ms", r.timings.layout_ms, r.timings.siglip2_ms, r.timings.ocr_ms);
+    println!("시간: 배치 {:.0} ms · GravityOCR-KO 계획 {:.0} ms · OCR {:.0} ms", r.timings.layout_ms, r.timings.siglip2_ms, r.timings.ocr_ms);
     let mut all = String::new();
     for c in &r.crops {
         println!(

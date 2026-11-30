@@ -9,6 +9,7 @@ use super::accel;
 use super::document::DocumentReader;
 use super::model_store::{model_dir, models_dir};
 use super::pointer::PointerModel;
+use super::prepare;
 use super::residency::{Budget, Residency};
 use super::zoro::{open_engine_models, SharedBackbone};
 
@@ -25,6 +26,7 @@ pub struct Runtime {
 pub fn open() -> Result<Runtime> {
     let device = accel::select_device()?;
     let backend = accel::backend_name(&device);
+    prepare::ensure_all(&models_dir(), &mut |m| eprintln!("{m}"))?;
     let residency = Residency::shared(device.clone(), Budget::auto(&device));
     let (model, writer) = open_engine_models(&model_dir("zoro"), residency.clone())?;
     let reader = Arc::new(DocumentReader::open(&models_dir(), residency)?);

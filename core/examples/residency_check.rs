@@ -39,7 +39,7 @@ fn spec(model: &str, id: ModelId) -> Result<ModelSpec> {
 fn main() -> Result<()> {
     let device = accel::select_device()?;
     let zoro = spec("zoro", ModelId::Zoro)?;
-    let gocr = spec("gocr", ModelId::Gocr)?;
+    let gocr = spec("GravityOCR-KO", ModelId::Gocr)?;
     let zoro_blocks = zoro.file.meta_usize("zoro.block_count")? as usize;
     let gocr_blocks = gocr.file.meta_usize("gocr.block_count")? as usize;
 
@@ -52,8 +52,8 @@ fn main() -> Result<()> {
     let free0 = res.free_bytes();
     println!("처음 장치 여유: {:?} MB\n", free0.map(mb));
 
-    let gocr_vision = Phase::new("gocr:비전", [Group::Vision]);
-    let gocr_language = Phase::new("gocr:언어", [Group::Embedding, Group::blocks(0..gocr_blocks), Group::Output]);
+    let gocr_vision = Phase::new("GravityOCR-KO:비전", [Group::Vision]);
+    let gocr_language = Phase::new("GravityOCR-KO:언어", [Group::Embedding, Group::blocks(0..gocr_blocks), Group::Output]);
     let zoro_text = Phase::new("zoro:텍스트", [Group::blocks(0..zoro_blocks), Group::Output]);
 
     let mut single_model_always = true;
@@ -76,12 +76,12 @@ fn main() -> Result<()> {
         Ok(())
     };
 
-    step(&mut res, "1 gocr 비전", &gocr, &gocr_vision)?;
+    step(&mut res, "1 GravityOCR-KO 비전", &gocr, &gocr_vision)?;
     let vision_only = res.resident_groups();
     if vision_only != vec![Group::Vision] {
         bail!("비전 단계에서 비전만 올라와야 합니다: {vision_only:?}");
     }
-    step(&mut res, "2 gocr 언어", &gocr, &gocr_language)?;
+    step(&mut res, "2 GravityOCR-KO 언어", &gocr, &gocr_language)?;
     if res.resident_groups().contains(&Group::Vision) {
         bail!("언어 단계에서는 비전이 내려가 있어야 합니다");
     }
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
     if res.resident_model() != Some(ModelId::Zoro) || res.resident_groups().iter().any(|g| matches!(g, Group::Vision | Group::Embedding)) {
         bail!("zoro 단계에는 zoro 의 텍스트 블록과 출력만 있어야 합니다: {:?}", res.resident_groups());
     }
-    step(&mut res, "4 gocr 비전 (다시)", &gocr, &gocr_vision)?;
+    step(&mut res, "4 GravityOCR-KO 비전 (다시)", &gocr, &gocr_vision)?;
     res.release_all()?;
     println!(
         "{:<22} 상주 {:.0} MB · 장치 여유 {:?} MB",

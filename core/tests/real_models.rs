@@ -1,4 +1,4 @@
-//! 실제 모델 파일(모델 폴더의 `zoro`, `gocr`, `siglip2`)과 실제 장치로 하는 점검.
+//! 실제 모델 파일(모델 폴더의 `zoro`, `GravityOCR-KO`)과 실제 장치로 하는 점검.
 //! 모델 파일과 GPU 가 있어야 하고 오래 걸려서 기본 실행에서는 건너뜁니다.
 //!
 //!   cargo test -p zorogravity-core --test real_models -- --ignored --nocapture --test-threads 1
@@ -20,14 +20,14 @@ use zorogravity_core::privacy::node_hash;
 use zorogravity_core::state_machine::{CaseOutcome, Engine};
 use zorogravity_core::verdict::Verdict;
 use zorogravity_core::ai::document::DocumentReader;
+use zorogravity_core::ai::gocr::{self, siglit::{SiglitHead, DEFAULT_SCAN_PATCHES, SIGLIT_HEAD_FILE}, Strategy, EARLY_EXIT};
 use zorogravity_core::ai::jev_head::JevHead;
 use zorogravity_core::ai::model_store::{model_dir, models_dir};
 use zorogravity_core::ai::ocr::{LanguageDecoder, LanguageWeights, OcrEngine, PhaseCtx, VisionEncoder};
 use zorogravity_core::ai::pointer::{PointerModel, PointerPrompt};
+use zorogravity_core::ai::prepare::find_bundled_asset;
 use zorogravity_core::ai::residency::{Action, Budget, DeviceMemoryShort, Group, Loaded, ModelId, Phase, Residency, SharedResidency};
-use zorogravity_core::ai::siglip2::image::prepare as siglip2_prepare;
 use zorogravity_core::ai::siglip2::plan::CropKind;
-use zorogravity_core::ai::siglip2::Siglip2;
 use zorogravity_core::ai::speculative::{BlockDiffusion, Speculation};
 use zorogravity_core::ai::zoro::model::StreamMode;
 use zorogravity_core::ai::tokenizer::token_covering;
@@ -243,7 +243,7 @@ fn zoro_and_the_ocr_phases_take_turns_on_one_device() {
     let task = gate3_task("있음 (1홉)", "아니오");
     let before = model.probabilities(&task).unwrap();
 
-    let ocr = OcrEngine::open(&model_dir("gocr"), res.clone(), VisionProbe, LanguageProbe).expect("gocr 열기");
+    let ocr = OcrEngine::open(&model_dir("GravityOCR-KO"), res.clone(), VisionProbe, LanguageProbe).expect("GravityOCR-KO 열기");
     let out = ocr.recognize(&[(), ()]).unwrap();
     println!("비전 {:.0} MB · 언어 {:.0} MB", out[0].0 as f64 / 1048576.0, out[0].1 as f64 / 1048576.0);
     assert_eq!(out.len(), 2);
@@ -275,17 +275,22 @@ const SALT: &[u8] = b"test-salt-not-for-production";
 
 #[test]
 #[ignore]
-fn siglip2_finds_the_document_and_keeps_each_tower_apart() -> Result<()> {
+fn gravity_ocr_ko_siglit_finds_the_document_with_single_vision_backbone() -> Result<()> {
     let res = residency();
-    let model = Siglip2::open(&model_dir("siglip2"), res.clone())?;
+    let dir = model_dir("GravityOCR-KO");
+    let head_path = if dir.join(SIGLIT_HEAD_FILE).exists() {
+        dir.join(SIGLIT_HEAD_FILE)
+    } else {
+        find_bundled_asset(SIGLIT_HEAD_FILE).expect("bundled siglit_head.safetensors")
+    };
+    let head = SiglitHead::from_file(&head_path)?;
+    let engine = gocr::open(&dir, res.clone(), 256, Strategy::Speculative { early_exit: Some(EARLY_EXIT) })?;
     let img = image::open(SAMPLE_FORM)?.to_rgb8();
-    let input = siglip2_prepare(&img, model.config().patch, 256)?;
-    assert!(input.n_patches() <= 256);
-    let grid = model.encode_image(&input)?;
-    assert_eq!(res.lock().unwrap().resident_groups(), vec![Group::Vision], "문구 앵커 없이 페이지만 읽을 때는 비전 타워만 올라옵니다");
+    let grid = engine.encode_vision_grids(&[&img], DEFAULT_SCAN_PATCHES, Some(&head))?.into_iter().next().expect("grid");
+    assert!(grid.len() <= DEFAULT_SCAN_PATCHES);
+    assert_eq!(res.lock().unwrap().resident_groups(), vec![Group::Vision], "페이지를 읽을 때는 GravityOCR-KO 비전 타워만 올라옵니다");
     let texts = ["a korean document".to_string(), "a photo of a cat".to_string()];
-    let v = model.encode_phrases(&texts)?;
-    assert_eq!(res.lock().unwrap().resident_groups(), vec![Group::Text], "문구를 읽을 때는 텍스트 타워만 올라옵니다");
+    let v = engine.encode_siglit_phrases(&head, &texts)?;
     let cos = |t: &[f32]| grid.pooled.iter().zip(t).map(|(a, b)| a * b).sum::<f32>();
     assert!(cos(&v[0]) > cos(&v[1]) + 0.05, "서류: {} · 고양이: {}", cos(&v[0]), cos(&v[1]));
     Ok(())
@@ -304,7 +309,7 @@ fn a_page_is_cropped_and_read_with_one_model_at_a_time() -> Result<()> {
     assert!(title.output.text.contains("신청서"), "제목: {}", title.output.text);
     assert!(page.plan.crops.iter().any(|c| c.kind == CropKind::Sign), "서명 조각이 있어야 합니다");
 
-    // 모델은 SigLIP2 비전 → gocr 비전 → gocr 언어 순서로만 올라오고, 앞의 것은 그 전에 내려갑니다.
+    // 모델은 GravityOCR-KO 비전 → GravityOCR-KO 언어 순서로만 올라오고, 앞의 것은 그 전에 내려갑니다.
     let r = res.lock().unwrap();
     let mut resident: Vec<(ModelId, Group)> = Vec::new();
     let mut order: Vec<(ModelId, Group)> = Vec::new();
@@ -318,9 +323,8 @@ fn a_page_is_cropped_and_read_with_one_model_at_a_time() -> Result<()> {
             Action::Release => resident.retain(|e| *e != (t.model, t.group)),
         }
     }
-    assert_eq!(order[0], (ModelId::Siglip2, Group::Vision));
-    assert_eq!(order[1], (ModelId::Gocr, Group::Vision));
-    assert!(matches!(order[2], (ModelId::Gocr, Group::Blocks { .. })), "{order:?}");
+    assert_eq!(order[0], (ModelId::Gocr, Group::Vision));
+    assert!(matches!(order[1], (ModelId::Gocr, Group::Blocks { .. })), "{order:?}");
     assert!(!order.iter().any(|(_, g)| *g == Group::Text), "실행 때 텍스트 타워는 필요 없습니다");
     Ok(())
 }
@@ -338,7 +342,7 @@ fn pages_read_together_match_pages_read_one_by_one() -> Result<()> {
     let before = res.lock().unwrap().history().len();
     let together = reader.read_pages(&pages)?;
     let loads = res.lock().unwrap().history()[before..].iter().filter(|t| t.action == Action::Load && t.group == Group::Vision).count();
-    assert_eq!(loads, 2, "SigLIP2 비전과 gocr 비전이 한 번씩만 올라옵니다");
+    assert_eq!(loads, 1, "GravityOCR-KO 비전이 한 번만 올라옵니다");
     let texts = |r: &zorogravity_core::ai::document::PageReading| -> Vec<(CropKind, String)> { r.crops.iter().map(|c| (c.kind, c.output.text.clone())).collect() };
     for (page, got) in pages.iter().zip(&together) {
         assert_eq!(texts(got), texts(&reader.read(page)?));

@@ -74,11 +74,11 @@ where
     E: VisionEncoder,
     D: LanguageDecoder<Features = E::Features>,
 {
-    /// `model_dir/active.json` 이 가리키는 gocr GGUF 를 엽니다. 가중치는 여기서 올리지 않습니다.
+    /// `model_dir/active.json` 이 가리키는 GravityOCR-KO GGUF 를 엽니다. 가중치는 여기서 올리지 않습니다.
     pub fn open(model_dir: &Path, residency: SharedResidency, encoder: E, decoder: D) -> Result<Self> {
         let active = load_active(model_dir)?;
-        if active.architecture != "gocr" {
-            bail!("gocr 모델 폴더가 아닙니다: {} ({})", model_dir.display(), active.architecture);
+        if !matches!(active.architecture.as_str(), "GravityOCR-KO" | "gocr") {
+            bail!("GravityOCR-KO 모델 폴더가 아닙니다: {} ({})", model_dir.display(), active.architecture);
         }
         let file = Arc::new(WeightFile::open(&active.path)?);
         let engine = Self::from_file(file, residency, encoder, decoder)?;
@@ -89,7 +89,11 @@ where
     }
 
     pub fn from_file(file: Arc<WeightFile>, residency: SharedResidency, encoder: E, decoder: D) -> Result<Self> {
-        let blocks = file.meta_usize("gocr.block_count").context("gocr GGUF 가 아닙니다")?;
+        let arch = file.meta_str("general.architecture")?;
+        if !matches!(arch, "GravityOCR-KO" | "gocr") {
+            bail!("GravityOCR-KO GGUF 가 아닙니다: {arch}");
+        }
+        let blocks = file.meta_usize(&format!("{arch}.block_count")).context("GravityOCR-KO GGUF 가 아닙니다")?;
         Ok(Self { spec: ModelSpec::new(ModelId::Gocr, file), residency, blocks, encoder, decoder })
     }
 
@@ -107,6 +111,18 @@ where
 
     pub fn spec(&self) -> &ModelSpec {
         &self.spec
+    }
+
+    pub fn encoder(&self) -> &E {
+        &self.encoder
+    }
+
+    pub fn decoder(&self) -> &D {
+        &self.decoder
+    }
+
+    pub fn residency(&self) -> &SharedResidency {
+        &self.residency
     }
 
     /// 쓸 단계의 파일을 배경에서 미리 읽습니다.

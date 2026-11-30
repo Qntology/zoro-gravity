@@ -67,7 +67,7 @@ impl ModelId {
     pub fn name(self) -> &'static str {
         match self {
             Self::Zoro => "zoro",
-            Self::Gocr => "gocr",
+            Self::Gocr => "GravityOCR-KO",
             Self::Siglip2 => "siglip2",
         }
     }
@@ -75,7 +75,7 @@ impl ModelId {
     pub fn from_architecture(arch: &str) -> Result<Self> {
         match arch {
             "zoro" => Ok(Self::Zoro),
-            "gocr" => Ok(Self::Gocr),
+            "GravityOCR-KO" | "gocr" => Ok(Self::Gocr),
             "siglip2" => Ok(Self::Siglip2),
             other => bail!("알 수 없는 모델 구조: {other}"),
         }
