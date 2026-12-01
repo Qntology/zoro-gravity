@@ -268,13 +268,16 @@ def eval_symbols(train_idx_json: Path, train_grid_dir: Path, test_idx_json: Path
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--zoro-root", default=r"c:\Users\HP\Documents\GitHub\zoro-gravity")
-    ap.add_argument("--bp-root", default=r"c:\Users\HP\Documents\GitHub\blueprint-sandbox")
-    ap.add_argument("--siglip2-dir", required=True, help="out/siglip2_bench/grids")
-    ap.add_argument("--gocr-dir", required=True, help="out/distill or v2 grid root")
-    ap.add_argument("--siglip2-maxp", type=int, default=256)
-    ap.add_argument("--gocr-maxp", type=int, default=384)
+    ap.add_argument("--zoro-root", default=r"c:\Users\lp\Documents\GitHub\zoro-gravity")
+    ap.add_argument("--bp-root", default=r"c:\Users\lp\Documents\GitHub\blueprint-sandbox")
+    ap.add_argument("--siglip2-dir", "--baseline-dir", dest="siglip2_dir", required=True, help="baseline grid root")
+    ap.add_argument("--gocr-dir", "--candidate-dir", dest="gocr_dir", required=True, help="candidate grid root")
+    ap.add_argument("--baseline-label", default="Baseline")
+    ap.add_argument("--candidate-label", default="Candidate")
+    ap.add_argument("--siglip2-maxp", "--baseline-maxp", dest="siglip2_maxp", type=int, default=256)
+    ap.add_argument("--gocr-maxp", "--candidate-maxp", dest="gocr_maxp", type=int, default=384)
     ap.add_argument("--timings-json", default="")
+    ap.add_argument("--out-json", default="zoro-gravity/out/distill/bench_summary.json")
     args = ap.parse_args()
 
     zr = Path(args.zoro_root)
@@ -286,120 +289,148 @@ def main():
 
     def run_all_for(label: str, root: Path, maxp: int, sym_maxp: int):
         res = {"label": label}
-        # Suite 1: Civil forms (192 train -> 64 test)
+        # Suite 1: Civil forms (train -> held-out eval)
         X1_tr, Y1_tr, D1_tr, _, _ = load_pages_dataset(root / "forms", zr / "out" / "forms", maxp)
         X1_ev, Y1_ev, _, _, _ = load_pages_dataset(root / "forms_test", zr / "out" / "forms_test", maxp)
-        res["suite1_forms"] = eval_probe(X1_tr, Y1_tr, D1_tr, X1_ev, Y1_ev)
+        res["suite1_forms"] = eval_probe(X1_tr, Y1_tr, D1_tr, X1_ev, Y1_ev) if len(X1_tr) and len(X1_ev) else None
 
         # Suite 2: KO Master matching
-        res["suite2_masters"] = eval_master_matching(root / "masters", root / "field", br / "out" / "field", maxp)
+        res["suite2_masters"] = eval_master_matching(root / "masters", root / "field", br / "out" / "field", maxp) if (root / "masters").is_dir() and (root / "field").is_dir() else None
         # Suite 2b: EN Master matching
         en_m_dir = root / "en_masters"
         en_f_dir = root / "en_pid_field"
         en_j_dir = zr / "out" / "diverse_eval" / "en_pid_field"
-        res["suite2b_en_masters"] = eval_master_matching(en_m_dir, en_f_dir, en_j_dir, maxp) if en_m_dir.is_dir() and en_f_dir.is_dir() else None
+        res["suite2b_en_masters"] = eval_master_matching(en_m_dir, en_f_dir, en_j_dir, maxp) if en_m_dir.is_dir() and en_f_dir.is_dir() and en_j_dir.is_dir() else None
 
         # Suite 3: Industrial symbols (pooled vs mean_patch best)
-        s_mp = eval_symbols(br / "out" / "symbols" / "train.json", root / "symbols_train", br / "out" / "symbols" / "test.json", root / "symbols_test", sym_maxp, "mean_patch")
-        s_pl = eval_symbols(br / "out" / "symbols" / "train.json", root / "symbols_train", br / "out" / "symbols" / "test.json", root / "symbols_test", sym_maxp, "pooled")
-        res["suite3_symbols"] = s_mp if s_mp["sym_acc"] >= s_pl["sym_acc"] else s_pl
-        res["suite3_feature"] = "mean_patch" if s_mp["sym_acc"] >= s_pl["sym_acc"] else "pooled"
+        if (root / "symbols_train").is_dir() and (root / "symbols_test").is_dir():
+            s_mp = eval_symbols(br / "out" / "symbols" / "train.json", root / "symbols_train", br / "out" / "symbols" / "test.json", root / "symbols_test", sym_maxp, "mean_patch")
+            s_pl = eval_symbols(br / "out" / "symbols" / "train.json", root / "symbols_train", br / "out" / "symbols" / "test.json", root / "symbols_test", sym_maxp, "pooled")
+            res["suite3_symbols"] = s_mp if s_mp["sym_acc"] >= s_pl["sym_acc"] else s_pl
+            res["suite3_feature"] = "mean_patch" if s_mp["sym_acc"] >= s_pl["sym_acc"] else "pooled"
+        else:
+            res["suite3_symbols"] = None
 
-        # Suite 4a: FUNSD (real scanned forms: train 149 -> test 50)
+        # Suite 4a: FUNSD
         Xf_tr, Yf_tr, Df_tr, _, _ = load_pages_dataset(root / "funsd_train", zr / "out" / "diverse_train" / "funsd", maxp)
         Xf_ev, Yf_ev, _, _, _ = load_pages_dataset(root / "funsd_eval", zr / "out" / "diverse_eval" / "funsd", maxp)
         res["suite4_funsd"] = eval_probe(Xf_tr, Yf_tr, Df_tr, Xf_ev, Yf_ev) if len(Xf_tr) and len(Xf_ev) else None
 
-        # Suite 4b: DocLayNet (real docs: train -> validation)
+        # Suite 4b: DocLayNet
         Xd_tr, Yd_tr, Dd_tr, _, _ = load_pages_dataset(root / "doclaynet_train", zr / "out" / "diverse_train" / "doclaynet", maxp)
         Xd_ev, Yd_ev, _, Cd_ev, _ = load_pages_dataset(root / "doclaynet_eval", zr / "out" / "diverse_eval" / "doclaynet", maxp)
         res["suite4_doclaynet"] = eval_probe(Xd_tr, Yd_tr, Dd_tr, Xd_ev, Yd_ev, Cd_ev) if len(Xd_tr) and len(Xd_ev) else None
 
-        # Suite 5: Diverse Drawings + Industrial + Business (KO+EN Mixed, train 180 -> eval 60)
+        # Suite 5: Diverse KO+EN
         Xs_tr, Ys_tr, Ds_tr, _, _ = load_pages_dataset(root / "synth_train", zr / "out" / "diverse_train" / "synth", maxp)
         Xs_ev, Ys_ev, _, Cs_ev, _ = load_pages_dataset(root / "synth_eval", zr / "out" / "diverse_eval" / "synth", maxp)
         res["suite5_diverse"] = eval_probe(Xs_tr, Ys_tr, Ds_tr, Xs_ev, Ys_ev, Cs_ev) if len(Xs_tr) and len(Xs_ev) else None
 
-        # Suite 5b: Pure English Diverse Drawings + Industrial + Business (train 60 -> eval 32)
+        # Suite 5b: Pure EN Diverse
         Xe_tr, Ye_tr, De_tr, _, _ = load_pages_dataset(root / "synth_en_train", zr / "out" / "diverse_train" / "synth_en", maxp)
         Xe_ev, Ye_ev, _, Ce_ev, _ = load_pages_dataset(root / "synth_en_eval", zr / "out" / "diverse_eval" / "synth_en", maxp)
         res["suite5b_diverse_en"] = eval_probe(Xe_tr, Ye_tr, De_tr, Xe_ev, Ye_ev, Ce_ev) if len(Xe_tr) and len(Xe_ev) else None
 
-        # Suite 6: V3 Education / Exam Domain (exam sheets, answer sheets, score reports)
+        # Suite 6: V3 Education / Exam Domain
         X6_tr, Y6_tr, D6_tr, _, _ = load_pages_dataset(root / "exam_edu_train", zr / "out" / "exam_edu_train", maxp)
         X6_ev, Y6_ev, _, C6_ev, _ = load_pages_dataset(root / "exam_edu_eval", zr / "out" / "exam_edu_eval", maxp)
         res["suite6_exam_edu"] = eval_probe(X6_tr, Y6_tr, D6_tr, X6_ev, Y6_ev, C6_ev) if len(X6_tr) and len(X6_ev) else None
 
-        # Suite 7: V3 Ranked Industrial Domains (building_mep, electrical, fire_safety)
+        # Suite 7: V3 Ranked Industrial Domains
         X7_tr, Y7_tr, D7_tr, _, _ = load_pages_dataset(root / "ind_v3_train", zr / "out" / "ind_v3_train", maxp)
         X7_ev, Y7_ev, _, C7_ev, _ = load_pages_dataset(root / "ind_v3_eval", zr / "out" / "ind_v3_eval", maxp)
         res["suite7_ind_v3"] = eval_probe(X7_tr, Y7_tr, D7_tr, X7_ev, Y7_ev, C7_ev) if len(X7_tr) and len(X7_ev) else None
 
-        # Suite 8: V3 Healthcare / Enterprise / Legal Domain (diagnosis, prescription, receipt, invoice)
+        # Suite 8: V3 Healthcare / Enterprise / Legal Domain
         X8_tr, Y8_tr, D8_tr, _, _ = load_pages_dataset(root / "biz_med_legal_train", zr / "out" / "biz_med_legal_train", maxp)
         X8_ev, Y8_ev, _, C8_ev, _ = load_pages_dataset(root / "biz_med_legal_eval", zr / "out" / "biz_med_legal_eval", maxp)
         res["suite8_biz_med_legal"] = eval_probe(X8_tr, Y8_tr, D8_tr, X8_ev, Y8_ev, C8_ev) if len(X8_tr) and len(X8_ev) else None
+
+        # Suite 9: V4 New Industrial Domains (semiconductor_fab, water_plant)
+        X9_tr, Y9_tr, D9_tr, _, _ = load_pages_dataset(root / "v4_ind_new_train", zr / "out" / "v4_ind_new_train", maxp)
+        X9_ev, Y9_ev, _, C9_ev, _ = load_pages_dataset(root / "v4_ind_new_eval", zr / "out" / "v4_ind_new_eval", maxp)
+        res["suite9_v4_ind_new"] = eval_probe(X9_tr, Y9_tr, D9_tr, X9_ev, Y9_ev, C9_ev) if len(X9_tr) and len(X9_ev) else None
+
+        # Suite 10: V4 New Doc Domains (legal, logistics, finance)
+        X10_tr, Y10_tr, D10_tr, _, _ = load_pages_dataset(root / "v4_doc_new_train", zr / "out" / "v4_doc_new_train", maxp)
+        X10_ev, Y10_ev, _, C10_ev, _ = load_pages_dataset(root / "v4_doc_new_eval", zr / "out" / "v4_doc_new_eval", maxp)
+        res["suite10_v4_doc_new"] = eval_probe(X10_tr, Y10_tr, D10_tr, X10_ev, Y10_ev, C10_ev) if len(X10_tr) and len(X10_ev) else None
+
+        # Suite 11: V4 14-Domain x 8-Language Balanced Eval
+        X11_tr, Y11_tr, D11_tr, _, _ = load_pages_dataset(root / "v4_multilingual_8lang_train", zr / "out" / "v4_multilingual_8lang_train", maxp)
+        X11_ev, Y11_ev, _, C11_ev, _ = load_pages_dataset(root / "v4_multilingual_8lang_eval", zr / "out" / "v4_multilingual_8lang_eval", maxp)
+        res["suite11_8lang"] = eval_probe(X11_tr, Y11_tr, D11_tr, X11_ev, Y11_ev, C11_ev) if len(X11_tr) and len(X11_ev) else None
+
+        # Suite 12: V4 Dedicated Rough / Handwritten / Fax / Redline (14 Domains x 8 Langs)
+        X12_tr, Y12_tr, D12_tr, _, _ = load_pages_dataset(root / "v4_rough_handwritten_train", zr / "out" / "v4_rough_handwritten_train", maxp)
+        X12_ev, Y12_ev, _, C12_ev, _ = load_pages_dataset(root / "v4_rough_handwritten_eval", zr / "out" / "v4_rough_handwritten_eval", maxp)
+        res["suite12_rough"] = eval_probe(X12_tr, Y12_tr, D12_tr, X12_ev, Y12_ev, C12_ev) if len(X12_tr) and len(X12_ev) else None
         return res
 
-    r_sig = run_all_for("SigLIP2-so400m", sdir, args.siglip2_maxp, 64)
-    r_gocr = run_all_for("GravityOCR-KO+GLM-SigLiT", gdir, args.gocr_maxp, 64)
+    r_sig = run_all_for(args.baseline_label, sdir, args.siglip2_maxp, 64)
+    r_gocr = run_all_for(args.candidate_label, gdir, args.gocr_maxp, 64)
 
-    print("\n" + "=" * 86)
-    print("  HEAD-TO-HEAD BENCHMARK: SigLIP2 vs GravityOCR-KO + GLM-SigLiT (RTX 3050 CUDA)")
-    print("=" * 86)
+    print("\n" + "=" * 92)
+    print(f"  BENCHMARK: {args.baseline_label} vs {args.candidate_label}")
+    print("=" * 92)
 
     def row(name, a, b, fmt="{:.4f}"):
         diff = b - a
         win = "WIN" if b >= a else "TRAIL"
-        print(f"  {name:<38} | SigLIP2={fmt.format(a)} | GravityOCR-KO={fmt.format(b)} | Δ={diff:+.4f} [{win}]")
+        print(f"  {name:<40} | {args.baseline_label}={fmt.format(a)} | {args.candidate_label}={fmt.format(b)} | Δ={diff:+.4f} [{win}]")
 
-    row("Suite 1 Forms (CV LOO AUC)", r_sig["suite1_forms"]["cv_auc"], r_gocr["suite1_forms"]["cv_auc"])
-    row("Suite 1 Forms (Held-out 64 AUC)", r_sig["suite1_forms"]["eval_mean"], r_gocr["suite1_forms"]["eval_mean"])
-    row("Suite 2 P&ID Master Match Acc (KO)", r_sig["suite2_masters"]["acc"], r_gocr["suite2_masters"]["acc"])
-    row("Suite 2 P&ID Master Margin (KO)", r_sig["suite2_masters"]["mean_margin"], r_gocr["suite2_masters"]["mean_margin"])
+    if r_sig.get("suite1_forms") and r_gocr.get("suite1_forms"):
+        row("Suite 1 Forms (CV LOO AUC)", r_sig["suite1_forms"]["cv_auc"], r_gocr["suite1_forms"]["cv_auc"])
+        row("Suite 1 Forms (Held-out 64 AUC)", r_sig["suite1_forms"]["eval_mean"], r_gocr["suite1_forms"]["eval_mean"])
+    if r_sig.get("suite2_masters") and r_gocr.get("suite2_masters"):
+        row("Suite 2 P&ID Master Match Acc (KO)", r_sig["suite2_masters"]["acc"], r_gocr["suite2_masters"]["acc"])
+        row("Suite 2 P&ID Master Margin (KO)", r_sig["suite2_masters"]["mean_margin"], r_gocr["suite2_masters"]["mean_margin"])
     if r_sig.get("suite2b_en_masters") and r_gocr.get("suite2b_en_masters"):
         row("Suite 2b P&ID Master Match Acc (EN)", r_sig["suite2b_en_masters"]["acc"], r_gocr["suite2b_en_masters"]["acc"])
         row("Suite 2b P&ID Master Margin (EN)", r_sig["suite2b_en_masters"]["mean_margin"], r_gocr["suite2b_en_masters"]["mean_margin"])
-    row("Suite 3 Symbols Clean Acc", r_sig["suite3_symbols"]["sym_acc"], r_gocr["suite3_symbols"]["sym_acc"])
-    row("Suite 3 Symbols Negative FAR (lower=best)", -r_sig["suite3_symbols"]["none_far"], -r_gocr["suite3_symbols"]["none_far"])
-    if r_sig["suite4_funsd"] and r_gocr["suite4_funsd"]:
+    if r_sig.get("suite3_symbols") and r_gocr.get("suite3_symbols"):
+        row("Suite 3 Symbols Clean Acc", r_sig["suite3_symbols"]["sym_acc"], r_gocr["suite3_symbols"]["sym_acc"])
+        row("Suite 3 Symbols Neg FAR (higher=best)", -r_sig["suite3_symbols"]["none_far"], -r_gocr["suite3_symbols"]["none_far"])
+    if r_sig.get("suite4_funsd") and r_gocr.get("suite4_funsd"):
         row("Suite 4a Real FUNSD Test AUC (EN)", r_sig["suite4_funsd"]["eval_mean"], r_gocr["suite4_funsd"]["eval_mean"])
-    if r_sig["suite4_doclaynet"] and r_gocr["suite4_doclaynet"]:
+    if r_sig.get("suite4_doclaynet") and r_gocr.get("suite4_doclaynet"):
         row("Suite 4b Real DocLayNet Val AUC (EN)", r_sig["suite4_doclaynet"]["eval_mean"], r_gocr["suite4_doclaynet"]["eval_mean"])
-    if r_sig["suite5_diverse"] and r_gocr["suite5_diverse"]:
+    if r_sig.get("suite5_diverse") and r_gocr.get("suite5_diverse"):
         row("Suite 5 Diverse Eval AUC (KO+EN Mix)", r_sig["suite5_diverse"]["eval_mean"], r_gocr["suite5_diverse"]["eval_mean"])
         for c in ("drawings", "industrial", "business"):
             if c in r_sig["suite5_diverse"]["by_cat"] and c in r_gocr["suite5_diverse"]["by_cat"]:
                 row(f"  Suite 5 [{c}] Eval AUC", r_sig["suite5_diverse"]["by_cat"][c], r_gocr["suite5_diverse"]["by_cat"][c])
     if r_sig.get("suite5b_diverse_en") and r_gocr.get("suite5b_diverse_en"):
         row("Suite 5b Diverse Eval AUC (Pure EN)", r_sig["suite5b_diverse_en"]["eval_mean"], r_gocr["suite5b_diverse_en"]["eval_mean"])
-        for c in ("drawings", "industrial", "business"):
-            if c in r_sig["suite5b_diverse_en"]["by_cat"] and c in r_gocr["suite5b_diverse_en"]["by_cat"]:
-                row(f"  Suite 5b [{c}] Eval AUC", r_sig["suite5b_diverse_en"]["by_cat"][c], r_gocr["suite5b_diverse_en"]["by_cat"][c])
     if r_sig.get("suite6_exam_edu") and r_gocr.get("suite6_exam_edu"):
         row("Suite 6 V3 Education/Exam Eval AUC", r_sig["suite6_exam_edu"]["eval_mean"], r_gocr["suite6_exam_edu"]["eval_mean"])
-        for c in sorted(r_sig["suite6_exam_edu"].get("by_cat", {})):
-            if c in r_gocr["suite6_exam_edu"].get("by_cat", {}):
-                row(f"  Suite 6 [{c}] Eval AUC", r_sig["suite6_exam_edu"]["by_cat"][c], r_gocr["suite6_exam_edu"]["by_cat"][c])
     if r_sig.get("suite7_ind_v3") and r_gocr.get("suite7_ind_v3"):
         row("Suite 7 V3 Ranked Industrial Eval AUC", r_sig["suite7_ind_v3"]["eval_mean"], r_gocr["suite7_ind_v3"]["eval_mean"])
-        for c in ("building_mep", "electrical", "fire_safety"):
-            if c in r_sig["suite7_ind_v3"].get("by_cat", {}) and c in r_gocr["suite7_ind_v3"].get("by_cat", {}):
-                row(f"  Suite 7 [{c}] Eval AUC", r_sig["suite7_ind_v3"]["by_cat"][c], r_gocr["suite7_ind_v3"]["by_cat"][c])
     if r_sig.get("suite8_biz_med_legal") and r_gocr.get("suite8_biz_med_legal"):
         row("Suite 8 V3 Med/Biz/Legal Eval AUC", r_sig["suite8_biz_med_legal"]["eval_mean"], r_gocr["suite8_biz_med_legal"]["eval_mean"])
-        for c in sorted(r_sig["suite8_biz_med_legal"].get("by_cat", {})):
-            if c in r_gocr["suite8_biz_med_legal"].get("by_cat", {}):
-                row(f"  Suite 8 [{c}] Eval AUC", r_sig["suite8_biz_med_legal"]["by_cat"][c], r_gocr["suite8_biz_med_legal"]["by_cat"][c])
+    for key, title in [
+        ("suite9_v4_ind_new", "Suite 9 V4 New Ind (Semi/Water) AUC"),
+        ("suite10_v4_doc_new", "Suite 10 V4 New Doc (Legal/Log/Fin) AUC"),
+        ("suite11_8lang", "Suite 11 V4 14-Dom x 8-Lang Eval AUC"),
+        ("suite12_rough", "Suite 12 V4 Rough/Handwritten AUC"),
+    ]:
+        if r_sig.get(key) and r_gocr.get(key):
+            row(title, r_sig[key]["eval_mean"], r_gocr[key]["eval_mean"])
+            for c in sorted(r_sig[key].get("by_cat", {})):
+                if c in r_gocr[key].get("by_cat", {}):
+                    row(f"  {key.split('_')[0]} [{c}] AUC", r_sig[key]["by_cat"][c], r_gocr[key]["by_cat"][c])
 
     if timings:
-        print("-" * 86)
+        print("-" * 92)
         for k, v in timings.items():
-            print(f"  Speed {k:<32}: SigLIP2={v.get('siglip2','?')} | GravityOCR-KO={v.get('gocr','?')}")
-    print("=" * 86)
+            print(f"  Speed {k:<34}: {v}")
+    print("=" * 92)
 
-    out_summary = {"siglip2": r_sig, "gocr": r_gocr, "timings": timings}
-    Path("out/distill/bench_summary.json").write_text(json.dumps(out_summary, ensure_ascii=False, indent=2), encoding="utf8")
+    out_summary = {"baseline": r_sig, "candidate": r_gocr, "timings": timings}
+    outp = Path(args.out_json)
+    outp.parent.mkdir(parents=True, exist_ok=True)
+    outp.write_text(json.dumps(out_summary, ensure_ascii=False, indent=2), encoding="utf8")
+    print(f"Wrote benchmark summary -> {outp}")
 
 
 if __name__ == "__main__":

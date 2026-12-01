@@ -7,7 +7,7 @@ call scripts\rocm-env.bat
 if errorlevel 1 goto :failed
 set ZOROGRAVITY_DEVICE=rocm
 set CARGO_TARGET_DIR=%CD%\target-rocm
-cd app
+cd samples\govgraph\app
 call npm install
 if errorlevel 1 goto :failed
 call npx tauri dev --release --no-watch --features rocm -- --no-default-features

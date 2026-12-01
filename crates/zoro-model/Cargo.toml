@@ -1,0 +1,28 @@
+[package]
+name = "zoro-model"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Zoro-1 backbone, multimodal vision encoder, JEV pointer head, and TextWriter abstraction"
+
+[dependencies]
+anyhow = "1"
+candle-core = "0.11.0"
+candle-nn = "0.11.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zoro-cpu-kernels = { path = "../zoro-cpu-kernels" }
+zoro-runtime = { path = "../zoro-runtime", default-features = false }
+
+[dev-dependencies]
+zorogravity-models = { path = "../../tools/model-settings", default-features = false }
+
+[features]
+default = []
+vulkan = ["zoro-runtime/vulkan", "candle-core/vulkan", "candle-nn/vulkan"]
+rocm = ["zoro-runtime/rocm", "candle-core/rocm", "candle-nn/rocm"]
+cuda = ["zoro-runtime/cuda", "candle-core/cuda", "candle-nn/cuda"]
+metal = ["zoro-runtime/metal", "candle-core/metal", "candle-nn/metal"]

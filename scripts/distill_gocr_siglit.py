@@ -36,9 +36,26 @@ ZONE_QUERIES = {
         "exam question choices score",
         "medical diagnosis receipt invoice",
         "HVAC wiring SLD fire sprinkler riser",
+        "填报栏 手写填写 字段值",
+        "記入欄 手書き入力 項目値",
+        "champ de formulaire saisie manuscrite valeur",
+        "campo de formulario entrada manuscrita valor",
+        "Eingabefeld handschriftlich Wert",
+        "поле ввода рукописный текст значение",
         "form 입력란 value 값",
     ],
-    "sign": ["서명 날인 도장", "작성자 서명 직인", "signature stamp seal", "signature 서명 stamp 도장"],
+    "sign": [
+        "서명 날인 도장",
+        "작성자 서명 직인",
+        "signature stamp seal",
+        "签章 签名 印章",
+        "署名 押印 認印 サイン",
+        "signature cachet tampon",
+        "firma sello rúbrica",
+        "Unterschrift Stempel Siegel",
+        "подпись печать штамп",
+        "signature 서명 stamp 도장",
+    ],
     "table": [
         "표 테이블",
         "운전 기준치 일람표",
@@ -47,6 +64,12 @@ ZONE_QUERIES = {
         "table of numbers",
         "data table",
         "score sheet schedule table",
+        "明细表 数据表格 一览表",
+        "仕様表 明細一覧表 データ表",
+        "tableau récapitulatif grille de données",
+        "tabla de datos cuadro comparativo",
+        "Anlagetabelle Datentabelle Übersicht",
+        "спецификация таблица данных",
         "table 표 일람표",
     ],
     "title": [
@@ -57,6 +80,12 @@ ZONE_QUERIES = {
         "document title block",
         "drawing title",
         "exam paper invoice certificate title",
+        "标题栏 文件标题 图纸编号",
+        "表題欄 文書タイトル 図面番号",
+        "cartouche de titre en-tête document",
+        "cuadro de título encabezado documento",
+        "Schriftfeld Dokumenttitel Überschrift",
+        "основная надпись заголовок документа",
         "document title 문서 제목 표제란",
     ],
     "guide": [
@@ -66,6 +95,12 @@ ZONE_QUERIES = {
         "legend notes",
         "fine print paragraph",
         "exam instructions legend",
+        "注意事项 通用说明 图例",
+        "特記事項 案内 凡例 注意書き",
+        "consignes générales notes légende",
+        "notas generales instrucciones leyenda",
+        "allgemeine Hinweise Legende Anmerkung",
+        "технические примечания инструкция легенда",
         "fine print 고정 안내문 notes",
     ],
 }
@@ -80,25 +115,44 @@ KIND_MAP = {
 }
 
 SYMBOL_TEXTS = {
-    "pump": ["펌프 원심펌프", "centrifugal pump symbol"],
-    "valve": ["밸브 게이트밸브", "gate valve symbol"],
-    "turbine": ["터빈 증기터빈", "steam turbine symbol"],
-    "fan": ["팬 송풍기", "blower fan symbol"],
-    "exchanger": ["열교환기 냉각기", "heat exchanger symbol"],
-    "vessel": ["탱크 용기 드럼", "pressure vessel tank symbol"],
-    "breaker": ["차단기 개폐기", "circuit breaker symbol"],
-    "transformer": ["변압기", "power transformer symbol"],
-    "generator": ["발전기", "generator symbol"],
-    "panel": ["배전반 제어반 패널", "electrical panel cabinet symbol"],
-    "none": ["글자 배관 표 칸 일반 배경", "text pipe table cell none"],
+    "pump": ["펌프 원심펌프", "centrifugal pump symbol", "离心泵", "遠心ポンプ", "pompe centrifuge", "bomba centrífuga", "Kreiselpumpe", "центробежный насос"],
+    "valve": ["밸브 게이트밸브", "gate valve symbol", "闸阀 控制阀", "仕切弁 バルブ", "vanne d'arrêt", "válvula de compuerta", "Absperrschieber", "задвижка клапан"],
+    "turbine": ["터빈 증기터빈", "steam turbine symbol", "蒸汽轮机", "蒸気タービン", "turbine à vapeur", "turbina de vapor", "Dampfturbine", "паровая турбина"],
+    "fan": ["팬 송풍기", "blower fan symbol", "鼓风机 风机", "送風機 ファン", "ventilateur soufflant", "ventilador soplador", "Lüfter Gebläse", "вентилятор дымосос"],
+    "exchanger": ["열교환기 냉각기", "heat exchanger symbol", "换热器 冷却器", "熱交換器", "échangeur thermique", "intercambiador de calor", "Wärmetauscher", "теплообменник"],
+    "vessel": ["탱크 용기 드럼", "pressure vessel tank symbol", "压力容器 储罐", "圧力容器 タンク", "réservoir sous pression", "recipiente a presión", "Druckbehälter Tank", "сосуд резервуар"],
+    "breaker": ["차단기 개폐기", "circuit breaker symbol", "断路器 开关", "遮断器 ブレーカー", "disjoncteur", "interruptor automático", "Leistungsschalter", "автоматический выключатель"],
+    "transformer": ["변압기", "power transformer symbol", "电力变压器", "変圧器 トランス", "transformateur de puissance", "transformador eléctrico", "Leistungstransformator", "силовой трансформатор"],
+    "generator": ["발전기", "generator symbol", "发电机", "発電機 ジェネレータ", "générateur alternateur", "generador eléctrico", "Generator Stromerzeuger", "генератор"],
+    "panel": ["배전반 제어반 패널", "electrical panel cabinet symbol", "配电柜 控制盘", "配電盤 制御盤", "armoire électrique", "tablero eléctrico", "Schaltschrank Feld", "щит управления панель"],
+    "none": ["글자 배관 표 칸 일반 배경", "text pipe table cell none", "文字 管线 表格 背景", "文字 配管 表 セル 背景", "texte tuyauterie cellule fond", "texto tubería celda fondo", "Text Leitung Zelle Hintergrund", "текст труба ячейка фон"],
 }
 
 
 def load_raw_grid(path: str):
     raw = Path(path).read_bytes()
     r, c, d = struct.unpack("<III", raw[:12])
-    arr = np.frombuffer(raw[12:], dtype="<f4")[: r * c * d].reshape(r, c, d)
+    dt = "<f2" if path.endswith(".raw16.bin") else "<f4"
+    arr = np.frombuffer(raw[12:], dtype=dt)[: r * c * d].reshape(r, c, d)
     return r, c, torch.from_numpy(arr.copy()).to(torch.float16)
+
+
+def find_raw_bin(raw_dir: Path, stem: str, maxp: int) -> Path | None:
+    for ext in (f".p{maxp}.raw16.bin", f".p{maxp}.raw.bin"):
+        p = raw_dir / f"{stem}{ext}"
+        if p.is_file():
+            return p
+    return None
+
+
+def glob_raw_bins(raw_dir: Path, maxp: int) -> list[Path]:
+    seen = {}
+    for ext in (f"*.p{maxp}.raw.bin", f"*.p{maxp}.raw16.bin"):
+        for p in raw_dir.glob(ext):
+            stem = p.name.split(".")[0]
+            if stem not in seen or p.name.endswith(".raw16.bin"):
+                seen[stem] = p
+    return [seen[k] for k in sorted(seen)]
 
 
 def load_teacher_page_targets(path: str, target_rows: int, target_cols: int):
@@ -330,6 +384,11 @@ class PySiglitHead(nn.Module):
         self.vision_in_norm = nn.LayerNorm(in_dim, eps=1e-6)
         self.vision_in_proj = nn.Linear(in_dim, dim)
 
+        # V4.0 optional spatial residual depthwise 3x3 conv + gated global context residual (zero-init identity warm-start)
+        self.vision_spatial_conv = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
+        nn.init.zeros_(self.vision_spatial_conv.weight)
+        nn.init.zeros_(self.vision_spatial_conv.bias)
+
         self.vision_map_probe = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
         self.vision_map_in_proj_weight = nn.Parameter(torch.empty(3 * dim, dim))
         self.vision_map_in_proj_bias = nn.Parameter(torch.zeros(3 * dim))
@@ -338,6 +397,11 @@ class PySiglitHead(nn.Module):
         self.vision_map_layernorm = nn.LayerNorm(dim, eps=1e-6)
         self.vision_map_fc1 = nn.Linear(dim, mlp_dim)
         self.vision_map_fc2 = nn.Linear(mlp_dim, dim)
+
+        self.vision_ctx_proj = nn.Linear(dim, dim)
+        nn.init.normal_(self.vision_ctx_proj.weight, std=0.01)
+        nn.init.zeros_(self.vision_ctx_proj.bias)
+        self.vision_ctx_gate = nn.Parameter(torch.zeros(dim))
 
         self.text_in_proj = nn.Linear(text_in_dim, dim)
         self.text_conv = nn.Conv1d(dim, dim, kernel_size=3, padding=1)
@@ -365,6 +429,8 @@ class PySiglitHead(nn.Module):
 
         h0 = self.vision_in_proj(self.vision_in_norm(x))
         d = self.dim
+        h0_conv = self.vision_spatial_conv(h0.reshape(rows, cols, d).permute(2, 0, 1).unsqueeze(0)).squeeze(0).permute(1, 2, 0).reshape(-1, d)
+        h0 = h0 + h0_conv
         nh = self.num_heads
         hd = d // nh
 
@@ -382,6 +448,9 @@ class PySiglitHead(nn.Module):
         attn = attn.transpose(0, 1).reshape(1, d)
         vg = self.vision_map_out_proj(attn)
         pooled = (vg + self._map_mlp(self.vision_map_layernorm(vg))).squeeze(0)
+
+        ctx = torch.tanh(self.vision_ctx_proj(pooled)) * self.vision_ctx_gate
+        patches = patches + ctx.unsqueeze(0)
 
         return F.normalize(patches, dim=-1), F.normalize(pooled, dim=-1)
 
@@ -403,6 +472,11 @@ class PySiglitHead(nn.Module):
             ("vision.in_norm.bias", self.vision_in_norm.bias),
             ("vision.in_proj.weight", self.vision_in_proj.weight),
             ("vision.in_proj.bias", self.vision_in_proj.bias),
+            ("vision.spatial_conv.weight", self.vision_spatial_conv.weight),
+            ("vision.spatial_conv.bias", self.vision_spatial_conv.bias),
+            ("vision.ctx_proj.weight", self.vision_ctx_proj.weight),
+            ("vision.ctx_proj.bias", self.vision_ctx_proj.bias),
+            ("vision.ctx_gate", self.vision_ctx_gate),
             ("vision.map.probe", self.vision_map_probe),
             ("vision.map.in_proj_weight", self.vision_map_in_proj_weight),
             ("vision.map.in_proj_bias", self.vision_map_in_proj_bias),
@@ -437,9 +511,19 @@ class PySiglitHead(nn.Module):
         return state
 
     def apply_exported_state(self, state):
+        optional_v4 = {
+            "vision.spatial_conv.weight",
+            "vision.spatial_conv.bias",
+            "vision.ctx_proj.weight",
+            "vision.ctx_proj.bias",
+            "vision.ctx_gate",
+        }
         with torch.no_grad():
             for name, param in self._export_params():
-                param.copy_(state[name].float())
+                if name in state:
+                    param.copy_(state[name].float())
+                elif name not in optional_v4:
+                    raise KeyError(name)
 
     def resize_from_state(self, state):
         self.apply_exported_state(state)
@@ -511,14 +595,20 @@ def find_teacher_file(tdir: Path | None, stem: str):
     return None
 
 
-def add_manifest_source(pages, clean_index, sd_by_stem, phrase_map, manifest_path: Path, raw_dir: Path, teacher_dir: Path | None, maxp: int, is_doc: bool):
+def canonical_group(raw_group: str) -> str:
+    if raw_group.startswith("v4_") and (raw_group.endswith("_rough") or raw_group.endswith("_clean")):
+        return raw_group.rsplit("_", 1)[0]
+    return raw_group
+
+
+def add_manifest_source(pages, clean_index, sd_by_stem, phrase_map, manifest_path: Path, raw_dir: Path, teacher_dir: Path | None, maxp: int, is_doc: bool, backbone: int = 0):
     items = json.loads(manifest_path.read_text(encoding="utf8"))
     added = 0
     for item in items:
         pid_id = item["id"]
         safe = pid_id.replace("/", "_").replace("\\", "_")
-        rpath = raw_dir / f"{safe}.p{maxp}.raw.bin"
-        if not rpath.is_file():
+        rpath = find_raw_bin(raw_dir, safe, maxp)
+        if rpath is None:
             continue
         r, c, feat = load_raw_grid(str(rpath))
         zmask, tboxes = box_patch_labels(item.get("gt", []), float(item["width"]), float(item["height"]), r, c)
@@ -533,13 +623,15 @@ def add_manifest_source(pages, clean_index, sd_by_stem, phrase_map, manifest_pat
         t_gram, t_pooled, t_mean = load_teacher_page_targets(t_file, r, c) if t_file else (None, None, None)
         idx = len(pages)
         cid = item.get("clean_id")
+        clean_key = (backbone, pid_id)
         if cid and cid == pid_id:
-            clean_index[pid_id] = idx
+            clean_index[clean_key] = idx
         pages.append(
             {
                 "id": pid_id,
+                "backbone": backbone,
                 "clean_id": cid if cid != pid_id else None,
-                "group": item.get("group", pid_id),
+                "group": canonical_group(item.get("group", pid_id)),
                 "rows": r,
                 "cols": c,
                 "feat": feat,
@@ -555,6 +647,16 @@ def add_manifest_source(pages, clean_index, sd_by_stem, phrase_map, manifest_pat
     return added
 
 
+def load_phrase_map(token_embeds_path: str):
+    embeds_cat = load_file(token_embeds_path)["embeds"]
+    ids_meta = json.loads(Path(f"{token_embeds_path}.ids.json").read_text(encoding="utf8"))
+    pmap = {}
+    for entry in ids_meta:
+        s, l = entry["start"], entry["len"]
+        pmap[entry["phrase"]] = embeds_cat[s : s + l]
+    return pmap, tuple(embeds_cat.shape)
+
+
 def cmd_train(args):
     torch.set_num_threads(max(1, min(16, os.cpu_count() or 8)))
     torch.manual_seed(42)
@@ -565,13 +667,13 @@ def cmd_train(args):
     bp_root = Path(args.blueprint_root)
     maxp = args.max_patches
 
-    embeds_cat = load_file(args.token_embeds)["embeds"]
-    ids_meta = json.loads(Path(f"{args.token_embeds}.ids.json").read_text(encoding="utf8"))
-    phrase_map = {}
-    for entry in ids_meta:
-        s, l = entry["start"], entry["len"]
-        phrase_map[entry["phrase"]] = embeds_cat[s : s + l]
-    print(f"Loaded {len(phrase_map)} phrase token embeddings ({tuple(embeds_cat.shape)}).")
+    pm_ko, sh_ko = load_phrase_map(args.token_embeds)
+    phrase_maps = {0: pm_ko}
+    print(f"Loaded {len(pm_ko)} phrase token embeddings [ko] ({sh_ko}).")
+    if args.extra_token_embeds:
+        pm_base, sh_base = load_phrase_map(args.extra_token_embeds)
+        phrase_maps[1] = pm_base
+        print(f"Loaded {len(pm_base)} phrase token embeddings [base] ({sh_base}).")
 
     sd_by_stem = {}
     for sdp in ([args.self_distill] if args.self_distill else []) + list(args.extra_self_distill or []):
@@ -582,81 +684,125 @@ def cmd_train(args):
     pages = []
     clean_index = {}
     forms_dir = zoro_root / "out" / "forms"
-    forms_raw = Path(args.forms_raw)
-    forms_teacher = Path(args.forms_teacher) if args.forms_teacher else None
-    for raw_path in sorted(forms_raw.glob(f"*.p{maxp}.raw.bin")):
-        stem = raw_path.name.split(".")[0]
-        gt_path = forms_dir / f"{stem}.json"
-        if not gt_path.exists():
-            continue
-        gt = json.loads(gt_path.read_text(encoding="utf8"))
-        r, c, feat = load_raw_grid(str(raw_path))
-        zmask, tboxes = box_patch_labels(gt["gt"], gt["width"], gt["height"], r, c)
-        if stem in sd_by_stem:
-            sd_p = sd_by_stem[stem]
-            for cr in sd_p.get("crops", []):
-                txt = (cr.get("text") or "").strip()
-                if cr.get("mean_confidence", 0.0) >= 0.70 and txt in phrase_map:
-                    _, extra_tb = box_patch_labels([{"kind": "value", "box": cr["bbox"], "text": txt}], sd_p["width"], sd_p["height"], r, c)
-                    tboxes.extend(extra_tb)
-        t_file = find_teacher_file(forms_teacher, stem)
-        t_gram, t_pooled, t_mean = load_teacher_page_targets(t_file, r, c) if t_file else (None, None, None)
-        pages.append(
-            {
-                "id": stem,
-                "clean_id": None,
-                "group": gt.get("doc", stem),
-                "rows": r,
-                "cols": c,
-                "feat": feat,
-                "zone_mask": torch.from_numpy(zmask),
-                "text_boxes": [(p_idx, txt) for p_idx, txt in tboxes if txt in phrase_map],
-                "is_doc": True,
-                "t_gram": t_gram,
-                "t_pooled": t_pooled,
-                "t_mean": t_mean,
-            }
-        )
+
+    def load_forms_split(forms_raw_str: str, teacher_str: str, bb: int):
+        if not forms_raw_str or not Path(forms_raw_str).is_dir():
+            return 0
+        f_raw = Path(forms_raw_str)
+        f_teacher = Path(teacher_str) if teacher_str else None
+        pm = phrase_maps[bb]
+        cnt = 0
+        for raw_path in glob_raw_bins(f_raw, maxp):
+            stem = raw_path.name.split(".")[0]
+            gt_path = forms_dir / f"{stem}.json"
+            if not gt_path.exists():
+                continue
+            gt = json.loads(gt_path.read_text(encoding="utf8"))
+            r, c, feat = load_raw_grid(str(raw_path))
+            zmask, tboxes = box_patch_labels(gt["gt"], gt["width"], gt["height"], r, c)
+            if stem in sd_by_stem:
+                sd_p = sd_by_stem[stem]
+                for cr in sd_p.get("crops", []):
+                    txt = (cr.get("text") or "").strip()
+                    if cr.get("mean_confidence", 0.0) >= 0.70 and txt in pm:
+                        _, extra_tb = box_patch_labels([{"kind": "value", "box": cr["bbox"], "text": txt}], sd_p["width"], sd_p["height"], r, c)
+                        tboxes.extend(extra_tb)
+            t_file = find_teacher_file(f_teacher, stem)
+            t_gram, t_pooled, t_mean = load_teacher_page_targets(t_file, r, c) if t_file else (None, None, None)
+            pages.append(
+                {
+                    "id": stem,
+                    "backbone": bb,
+                    "clean_id": None,
+                    "group": gt.get("doc", stem),
+                    "rows": r,
+                    "cols": c,
+                    "feat": feat,
+                    "zone_mask": torch.from_numpy(zmask),
+                    "text_boxes": [(p_idx, txt) for p_idx, txt in tboxes if txt in pm],
+                    "is_doc": True,
+                    "t_gram": t_gram,
+                    "t_pooled": t_pooled,
+                    "t_mean": t_mean,
+                }
+            )
+            cnt += 1
+        return cnt
+
+    load_forms_split(args.forms_raw, args.forms_teacher, 0)
+    if args.dual_forms_raw and 1 in phrase_maps:
+        load_forms_split(args.dual_forms_raw, "", 1)
 
     pid_teacher = Path(args.pid_teacher) if args.pid_teacher else None
-    n_pid = add_manifest_source(pages, clean_index, sd_by_stem, phrase_map, Path(args.pid_manifest), Path(args.pid_raw), pid_teacher, maxp, False)
+    n_pid = add_manifest_source(pages, clean_index, sd_by_stem, phrase_maps[0], Path(args.pid_manifest), Path(args.pid_raw), pid_teacher, maxp, False, backbone=0)
+    if args.dual_pid_raw and 1 in phrase_maps:
+        n_pid += add_manifest_source(pages, clean_index, sd_by_stem, phrase_maps[1], Path(args.pid_manifest), Path(args.dual_pid_raw), None, maxp, False, backbone=1)
+
     n_extra = 0
     for spec in args.extra_sources or []:
         parts = spec.split("::")
         mpath, rpath = Path(parts[0]), Path(parts[1])
         tpath = Path(parts[2]) if len(parts) > 2 and parts[2] else None
-        n_extra += add_manifest_source(pages, clean_index, sd_by_stem, phrase_map, mpath, rpath, tpath, maxp, True)
-    print(f"Loaded {len(pages)} training pages (forms+P&ID={len(pages)-n_extra}, diverse_extra={n_extra}).")
+        n_extra += add_manifest_source(pages, clean_index, sd_by_stem, phrase_maps[0], mpath, rpath, tpath, maxp, True, backbone=0)
+    for spec in args.dual_extra_sources or []:
+        if 1 not in phrase_maps:
+            continue
+        parts = spec.split("::")
+        mpath, rpath = Path(parts[0]), Path(parts[1])
+        tpath = Path(parts[2]) if len(parts) > 2 and parts[2] else None
+        n_extra += add_manifest_source(pages, clean_index, sd_by_stem, phrase_maps[1], mpath, rpath, tpath, maxp, True, backbone=1)
 
-    # Symbol train crops (+ optional augmented training symbols)
+    ko_pages = sum(1 for p in pages if p["backbone"] == 0)
+    base_pages = sum(1 for p in pages if p["backbone"] == 1)
+    print(f"Loaded {len(pages)} training pages (ko={ko_pages}, base={base_pages}, diverse_extra={n_extra}).")
+
+    # Build cross-backbone pairing lookup by page id
+    by_id_bb: dict[str, dict[int, int]] = {}
+    for idx, p in enumerate(pages):
+        by_id_bb.setdefault(p["id"], {})[p["backbone"]] = idx
+    paired_ids = [(d[0], d[1]) for d in by_id_bb.values() if 0 in d and 1 in d]
+    print(f"Cross-backbone paired pages: {len(paired_ids)}")
+
+    # Symbol train crops (+ optional augmented training symbols, both backbones)
     sym_idx = json.loads((bp_root / "out" / "symbols" / "train.json").read_text(encoding="utf8"))
     sym_classes = sym_idx["classes"]
-    sym_raw = Path(args.symbols_raw)
-    sym_teacher = Path(args.symbols_teacher) if args.symbols_teacher else None
     symbols = []
-    for i, s in enumerate(sym_idx["samples"]):
-        rpath = sym_raw / f"train_{i}.p64.raw.bin"
-        if not rpath.exists():
-            continue
-        r, c, feat = load_raw_grid(str(rpath))
-        tf = find_teacher_file(sym_teacher, f"train_{i}")
-        tp, tm = load_teacher_symbol_targets(tf) if tf else (None, None)
-        symbols.append({"rows": r, "cols": c, "feat": feat, "label": sym_classes.index(s["class"]), "class": s["class"], "t_pooled": tp, "t_mean": tm})
 
-    for spec in args.extra_symbols or []:
-        parts = spec.split("::")
-        mpath, rdir = Path(parts[0]), Path(parts[1])
-        tdir = Path(parts[2]) if len(parts) > 2 and parts[2] else None
-        extra_s = json.loads(mpath.read_text(encoding="utf8"))
-        for item in extra_s.get("samples", []):
-            sid = item["id"].replace("/", "_").replace("\\", "_")
-            rp = rdir / f"{sid}.p64.raw.bin"
-            if not rp.is_file() or item["class"] not in sym_classes:
+    def load_sym_split(raw_dir_str: str, teacher_str: str, bb: int):
+        if not raw_dir_str or not Path(raw_dir_str).is_dir():
+            return
+        s_raw = Path(raw_dir_str)
+        s_teacher = Path(teacher_str) if teacher_str else None
+        for i, s in enumerate(sym_idx["samples"]):
+            rpath = find_raw_bin(s_raw, f"train_{i}", 64)
+            if rpath is None:
                 continue
-            r, c, feat = load_raw_grid(str(rp))
-            tf = find_teacher_file(tdir, sid)
+            r, c, feat = load_raw_grid(str(rpath))
+            tf = find_teacher_file(s_teacher, f"train_{i}")
             tp, tm = load_teacher_symbol_targets(tf) if tf else (None, None)
-            symbols.append({"rows": r, "cols": c, "feat": feat, "label": sym_classes.index(item["class"]), "class": item["class"], "t_pooled": tp, "t_mean": tm})
+            symbols.append({"backbone": bb, "rows": r, "cols": c, "feat": feat, "label": sym_classes.index(s["class"]), "class": s["class"], "t_pooled": tp, "t_mean": tm})
+
+    load_sym_split(args.symbols_raw, args.symbols_teacher, 0)
+    if args.dual_symbols_raw and 1 in phrase_maps:
+        load_sym_split(args.dual_symbols_raw, "", 1)
+
+    for bb, specs in [(0, args.extra_symbols or []), (1, args.dual_extra_symbols or [])]:
+        if bb not in phrase_maps:
+            continue
+        for spec in specs:
+            parts = spec.split("::")
+            mpath, rdir = Path(parts[0]), Path(parts[1])
+            tdir = Path(parts[2]) if len(parts) > 2 and parts[2] else None
+            extra_s = json.loads(mpath.read_text(encoding="utf8"))
+            for item in extra_s.get("samples", []):
+                sid = item["id"].replace("/", "_").replace("\\", "_")
+                rp = find_raw_bin(rdir, sid, 64)
+                if rp is None or item["class"] not in sym_classes:
+                    continue
+                r, c, feat = load_raw_grid(str(rp))
+                tf = find_teacher_file(tdir, sid)
+                tp, tm = load_teacher_symbol_targets(tf) if tf else (None, None)
+                symbols.append({"backbone": bb, "rows": r, "cols": c, "feat": feat, "label": sym_classes.index(item["class"]), "class": item["class"], "t_pooled": tp, "t_mean": tm})
 
     sym_by_cls = {}
     for s in symbols:
@@ -666,7 +812,7 @@ def cmd_train(args):
     val_pages = []
     if args.forms_test_raw and Path(args.forms_test_raw).exists():
         ft_dir = zoro_root / "out" / "forms_test"
-        for raw_path in sorted(Path(args.forms_test_raw).glob(f"*.p{maxp}.raw.bin"))[:16]:
+        for raw_path in glob_raw_bins(Path(args.forms_test_raw), maxp)[:16]:
             stem = raw_path.name.split(".")[0]
             gt_path = ft_dir / f"{stem}.json"
             if gt_path.exists():
@@ -679,6 +825,8 @@ def cmd_train(args):
     if args.init_from and Path(args.init_from).is_file():
         model.apply_exported_state(load_file(args.init_from))
         print(f"Warm-started model weights from {args.init_from}")
+    if args.ctx_gate_max >= 0:
+        model.vision_ctx_gate.data.clamp_(-args.ctx_gate_max, args.ctx_gate_max)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=3e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=args.lr * 0.05)
 
@@ -706,7 +854,10 @@ def cmd_train(args):
 
             opt.zero_grad()
 
-            zone_vecs = torch.stack([model.forward_text(phrase_map[rng.choice(ZONE_QUERIES[zk])]) for zk in zone_keys])
+            zone_vecs_by_bb = {
+                bb: torch.stack([model.forward_text(pm[rng.choice(ZONE_QUERIES[zk])]) for zk in zone_keys])
+                for bb, pm in phrase_maps.items()
+            }
 
             loss_patch = torch.tensor(0.0)
             loss_geom = torch.tensor(0.0)
@@ -715,18 +866,35 @@ def cmd_train(args):
             teacher_sp_cnt = 0
             scan_cnt = 0
 
-            batch_texts = []
-            for pid in batch_ids:
-                for _, txt in pages[pid]["text_boxes"][:2]:
-                    if txt not in batch_texts:
-                        batch_texts.append(txt)
-            while len(batch_texts) < 12 and all_page_phrases:
-                cand = rng.choice(all_page_phrases)
-                if cand not in batch_texts:
-                    batch_texts.append(cand)
-            batch_texts = batch_texts[:16]
-            text_vecs = torch.stack([model.forward_text(phrase_map[t]) for t in batch_texts]) if batch_texts else None
-            q_all = torch.cat([zone_vecs, text_vecs], dim=0) if text_vecs is not None else zone_vecs
+            batch_texts_by_bb: dict[int, list[str]] = {}
+            for bb in phrase_maps:
+                bt = []
+                for pid in batch_ids:
+                    if pages[pid]["backbone"] != bb:
+                        continue
+                    for _, txt in pages[pid]["text_boxes"][:2]:
+                        if txt not in bt:
+                            bt.append(txt)
+                bb_pool = [txt for pid in batch_ids if pages[pid]["backbone"] == bb for _, txt in pages[pid]["text_boxes"]]
+                while len(bt) < 10 and (bb_pool or all_page_phrases):
+                    cand = rng.choice(bb_pool if bb_pool else all_page_phrases)
+                    if cand in phrase_maps[bb] and cand not in bt:
+                        bt.append(cand)
+                    elif not bb_pool:
+                        break
+                batch_texts_by_bb[bb] = bt[:14]
+
+            text_vecs_by_bb = {}
+            q_all_by_bb = {}
+            for bb, pm in phrase_maps.items():
+                bt = batch_texts_by_bb.get(bb, [])
+                if bt:
+                    tv = torch.stack([model.forward_text(pm[t]) for t in bt])
+                    text_vecs_by_bb[bb] = tv
+                    q_all_by_bb[bb] = torch.cat([zone_vecs_by_bb[bb], tv], dim=0)
+                else:
+                    text_vecs_by_bb[bb] = None
+                    q_all_by_bb[bb] = zone_vecs_by_bb[bb]
 
             scale = model.logit_scale.exp().clamp(max=100.0)
             bias = model.logit_bias
@@ -743,6 +911,7 @@ def cmd_train(args):
 
             for pid in batch_ids:
                 p = pages[pid]
+                bb = p["backbone"]
                 raw = p["feat"].float().reshape(-1, 1024)
                 patches, pooled = model.forward_vision(raw, p["rows"], p["cols"])
                 mp_vec = F.normalize(patches.mean(dim=0), dim=-1)
@@ -757,13 +926,15 @@ def cmd_train(args):
                     t_mean_list.append(p["t_mean"].float())
                     t_idx_list.append(b_i)
 
+                q_all = q_all_by_bb[bb]
+                bt = batch_texts_by_bb.get(bb, [])
                 n_p = patches.shape[0]
                 y = torch.full((n_p, q_all.shape[0]), -1.0)
                 for zk_idx in range(len(zone_keys)):
                     pos_idx = p["zone_mask"][:, zk_idx]
                     y[pos_idx, zk_idx] = 1.0
-                if text_vecs is not None:
-                    t_map = {t: len(zone_keys) + ti for ti, t in enumerate(batch_texts)}
+                if text_vecs_by_bb[bb] is not None:
+                    t_map = {t: len(zone_keys) + ti for ti, t in enumerate(bt)}
                     for p_indices, txt in p["text_boxes"]:
                         if txt in t_map:
                             y[p_indices, t_map[txt]] = 1.0
@@ -781,13 +952,14 @@ def cmd_train(args):
                     teacher_sp_cnt += 1
 
                 cid = p["clean_id"]
-                if cid is not None and cid in clean_index and clean_index[cid] != pid:
-                    if cid not in clean_cache:
-                        cp = pages[clean_index[cid]]
+                ck = (bb, cid) if cid is not None else None
+                if ck is not None and ck in clean_index and clean_index[ck] != pid:
+                    if ck not in clean_cache:
+                        cp = pages[clean_index[ck]]
                         c_raw = cp["feat"].float().reshape(-1, 1024)
                         c_patches, _ = model.forward_vision(c_raw, cp["rows"], cp["cols"])
-                        clean_cache[cid] = c_patches
-                    c_patches = clean_cache[cid]
+                        clean_cache[ck] = c_patches
+                    c_patches = clean_cache[ck]
                     if c_patches.shape == patches.shape:
                         loss_scan = loss_scan + (1.0 - (patches * c_patches).sum(dim=-1).mean())
                         scan_cnt += 1
@@ -814,26 +986,46 @@ def cmd_train(args):
                 tm = torch.stack(t_mean_list)
                 loss_teacher_batch = F.mse_loss(sp @ sp.T, tp @ tp.T) + F.mse_loss(sm @ sm.T, tm @ tm.T)
 
-            # Explicit spatial patch contrastive matching on P&ID masters + scans (directly optimizes Suite 2 cosine margin)
+            # Cross-backbone alignment loss (GravityOCR-KO <-> GravityOCR)
+            loss_xbb = torch.tensor(0.0)
+            if paired_ids:
+                xb_picks = rng.sample(paired_ids, min(2, len(paired_ids)))
+                xb_terms = []
+                for idx0, idx1 in xb_picks:
+                    p0, g0 = model.forward_vision(pages[idx0]["feat"].float().reshape(-1, 1024), pages[idx0]["rows"], pages[idx0]["cols"])
+                    p1, g1 = model.forward_vision(pages[idx1]["feat"].float().reshape(-1, 1024), pages[idx1]["rows"], pages[idx1]["cols"])
+                    term = 1.0 - F.cosine_similarity(g0, g1, dim=-1)
+                    if p0.shape == p1.shape:
+                        term = term + 0.5 * ((1.0 - (p0 * p1.detach()).sum(dim=-1).mean()) + (1.0 - (p1 * p0.detach()).sum(dim=-1).mean()))
+                    xb_terms.append(term)
+                loss_xbb = sum(xb_terms) / len(xb_terms)
+
+            # Explicit spatial patch contrastive matching on P&ID masters + scans (2 draws/step across 7 domains)
             loss_master_match = torch.tensor(0.0)
             if pid_aug_ids and len(pid_clean_ids) >= 4:
-                aug_idx = rng.choice(pid_aug_ids)
-                ap_item = pages[aug_idx]
-                pos_cid = clean_index.get(ap_item["clean_id"])
-                same_shape_negs = [
-                    ci for ci in pid_clean_ids
-                    if ci != pos_cid and pages[ci]["group"] != ap_item["group"] and (pages[ci]["rows"], pages[ci]["cols"]) == (ap_item["rows"], ap_item["cols"])
-                ]
-                if pos_cid is not None and len(same_shape_negs) >= 3:
-                    cand_cids = [pos_cid] + rng.sample(same_shape_negs, min(5, len(same_shape_negs)))
-                    ap_patches, _ = model.forward_vision(ap_item["feat"].float().reshape(-1, 1024), ap_item["rows"], ap_item["cols"])
-                    sims_m = []
-                    for ci in cand_cids:
-                        mp_item = pages[ci]
-                        m_patches, _ = model.forward_vision(mp_item["feat"].float().reshape(-1, 1024), mp_item["rows"], mp_item["cols"])
-                        sims_m.append((ap_patches * m_patches).sum(dim=-1).mean())
-                    logits_m = torch.stack(sims_m) / 0.04
-                    loss_master_match = F.cross_entropy(logits_m.unsqueeze(0), torch.tensor([0], dtype=torch.long))
+                mm_terms = []
+                for aug_idx in rng.sample(pid_aug_ids, min(2, len(pid_aug_ids))):
+                    ap_item = pages[aug_idx]
+                    pos_cid = clean_index.get((ap_item["backbone"], ap_item["clean_id"]))
+                    same_shape_negs = [
+                        ci for ci in pid_clean_ids
+                        if ci != pos_cid
+                        and pages[ci]["backbone"] == ap_item["backbone"]
+                        and pages[ci]["group"] != ap_item["group"]
+                        and (pages[ci]["rows"], pages[ci]["cols"]) == (ap_item["rows"], ap_item["cols"])
+                    ]
+                    if pos_cid is not None and len(same_shape_negs) >= 3:
+                        cand_cids = [pos_cid] + rng.sample(same_shape_negs, min(5, len(same_shape_negs)))
+                        ap_patches, _ = model.forward_vision(ap_item["feat"].float().reshape(-1, 1024), ap_item["rows"], ap_item["cols"])
+                        sims_m = []
+                        for ci in cand_cids:
+                            mp_item = pages[ci]
+                            m_patches, _ = model.forward_vision(mp_item["feat"].float().reshape(-1, 1024), mp_item["rows"], mp_item["cols"])
+                            sims_m.append((ap_patches * m_patches).sum(dim=-1).mean())
+                        logits_m = torch.stack(sims_m) / 0.04
+                        mm_terms.append(F.cross_entropy(logits_m.unsqueeze(0), torch.tensor([0], dtype=torch.long)))
+                if mm_terms:
+                    loss_master_match = sum(mm_terms) / len(mm_terms)
 
             # Explicit spatial patch separation between DIFFERENT groups sharing the same grid
             loss_master_margin = torch.tensor(0.0)
@@ -877,11 +1069,17 @@ def cmd_train(args):
                     centroid_ce_loss(sym_pooled_t, sym_lbl_t, len(sym_classes), scale=10.0, label_smoothing=0.08)
                     + centroid_ce_loss(sym_mean_t, sym_lbl_t, len(sym_classes), scale=10.0, label_smoothing=0.08)
                 )
-                sym_q = torch.stack([model.forward_text(phrase_map[rng.choice(SYMBOL_TEXTS[cn])]) for cn in sym_classes])
-                y_sym = torch.full((len(sym_batch), len(sym_classes)), -1.0)
-                for bi, lbl in enumerate(sym_labels):
-                    y_sym[bi, lbl] = 1.0
-                l_txt = siglip_loss(sym_pooled_t @ sym_q.T, y_sym, scale, bias)
+                l_txt = torch.tensor(0.0)
+                for bb, pm in phrase_maps.items():
+                    bb_mask = [bi for bi, sb in enumerate(sym_batch) if sb["backbone"] == bb]
+                    if not bb_mask:
+                        continue
+                    sq = torch.stack([model.forward_text(pm[rng.choice(SYMBOL_TEXTS[cn])]) for cn in sym_classes])
+                    yb = torch.full((len(bb_mask), len(sym_classes)), -1.0)
+                    for r_i, bi in enumerate(bb_mask):
+                        yb[r_i, sym_labels[bi]] = 1.0
+                    l_txt = l_txt + siglip_loss(sym_pooled_t[bb_mask] @ sq.T, yb, scale, bias)
+                l_txt = l_txt / max(1, len(phrase_maps))
                 l_t_sym = torch.tensor(0.0)
                 if len(st_m) == len(sym_batch):
                     tm_s = torch.stack(st_m)
@@ -889,6 +1087,7 @@ def cmd_train(args):
                     l_t_sym = 0.5 * (F.mse_loss(sym_mean_t @ sym_mean_t.T, tm_s @ tm_s.T) + F.mse_loss(sym_pooled_t @ sym_pooled_t.T, tp_s @ tp_s.T))
                 loss_sym = 0.5 * l_sup + 0.5 * l_cent + 0.4 * l_txt + 3.0 * l_t_sym
 
+            loss_ctx_reg = 2.0 * model.vision_ctx_gate.pow(2).mean()
             loss = (
                 loss_patch
                 + 0.6 * loss_geom
@@ -898,11 +1097,15 @@ def cmd_train(args):
                 + 1.5 * loss_master_match
                 + 3.0 * loss_master_margin
                 + 0.4 * loss_page_global
+                + 0.8 * loss_xbb
                 + 3.0 * loss_sym
+                + loss_ctx_reg
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
+            if args.ctx_gate_max >= 0:
+                model.vision_ctx_gate.data.clamp_(-args.ctx_gate_max, args.ctx_gate_max)
 
             tot_loss += float(loss.detach().item())
             n_steps += 1
@@ -914,7 +1117,7 @@ def cmd_train(args):
             if val_pages:
                 model.eval()
                 with torch.no_grad():
-                    zq = torch.stack([model.forward_text(phrase_map[ZONE_QUERIES[zk][0]]) for zk in zone_keys])
+                    zq = torch.stack([model.forward_text(phrase_maps[0][ZONE_QUERIES[zk][0]]) for zk in zone_keys])
                     pos_s = [[] for _ in zone_keys]
                     neg_s = [[] for _ in zone_keys]
                     for vp in val_pages:
@@ -931,8 +1134,10 @@ def cmd_train(args):
             print(f"[Epoch {epoch:02d}/{args.epochs}] loss={tot_loss / max(1, n_steps):.4f} scale={sc_v:.2f} bias={bs_v:.2f}{val_msg}", flush=True)
 
     meta = {
-        "version": "2",
+        "version": "4",
         "tap": "post_layernorm_14x14",
+        "backbones": "GravityOCR-KO+GravityOCR",
+        "languages": "zh,en,fr,es,ru,de,ja,ko",
         "in_dim": str(model.in_dim),
         "text_in_dim": str(model.text_in_dim),
         "dim": str(model.dim),
@@ -946,28 +1151,58 @@ def cmd_train(args):
         op = Path(out_path)
         op.parent.mkdir(parents=True, exist_ok=True)
         save_file(state, str(op), metadata=meta)
-        print(f"Saved GLM-SigLiT head ({op.stat().st_size / 1e6:.2f} MB) -> {op}")
+        print(f"Saved GLM-SigLiT V4 head ({op.stat().st_size / 1e6:.2f} MB) -> {op}")
 
-    if args.parity_out and pages:
+    if args.config_out:
+        cfg_obj = {
+            "version": 4,
+            "architecture": "GLM-SigLiT",
+            "tap": "post_layernorm_14x14",
+            "backbones": ["trillionlabs/GravityOCR-KO", "trillionlabs/GravityOCR"],
+            "languages": ["zh", "en", "fr", "es", "ru", "de", "ja", "ko"],
+            "in_dim": model.in_dim,
+            "text_in_dim": model.text_in_dim,
+            "dim": model.dim,
+            "num_heads": model.num_heads,
+            "mlp_dim": model.mlp_dim,
+            "default_max_patches": maxp,
+            "use_pos_2d": model.use_pos_2d,
+            "spatial_conv": True,
+            "ctx_proj": True,
+            "domains": {
+                "blueprint-sandbox": ["power_plant", "aidc", "building_mep", "electrical", "fire_safety", "semiconductor_fab", "water_plant"],
+                "zoro-gravity": ["civil", "education", "healthcare", "enterprise", "legal", "logistics", "finance"],
+            },
+        }
+        Path(args.config_out).write_text(json.dumps(cfg_obj, ensure_ascii=False, indent=2), encoding="utf8")
+        print(f"Saved config -> {args.config_out}")
+
+    def emit_parity(target_path: str, bb: int):
+        cand = next((p for p in pages if p["backbone"] == bb), None)
+        if not target_path or cand is None:
+            return
+        pm = phrase_maps[bb]
         model.eval()
         model.apply_exported_state(load_file(args.out[0]))
         with torch.no_grad():
-            p0 = pages[0]
-            raw = p0["feat"].float().reshape(-1, 1024)
-            patches, pooled = model.forward_vision(raw, p0["rows"], p0["cols"])
-            sample_phrases = ["서명 날인 도장", "문서 제목 표제란", "표 테이블"]
-            q_vecs = [model.forward_text(phrase_map[sp]).tolist() for sp in sample_phrases]
+            raw = cand["feat"].float().reshape(-1, 1024)
+            patches, pooled = model.forward_vision(raw, cand["rows"], cand["cols"])
+            sample_phrases = [sp for sp in ["서명 날인 도장", "문서 제목 표제란", "signature stamp seal", "document title block", "明细表 数据表格 一览表", "подпись печать штамп"] if sp in pm]
+            q_vecs = [model.forward_text(pm[sp]).tolist() for sp in sample_phrases]
             parity = {
-                "page_id": p0["id"],
-                "rows": p0["rows"],
-                "cols": p0["cols"],
+                "page_id": cand["id"],
+                "rows": cand["rows"],
+                "cols": cand["cols"],
                 "patches_head": patches[:4, :16].tolist(),
                 "pooled": pooled.tolist(),
                 "phrases": sample_phrases,
                 "phrase_vecs": q_vecs,
             }
-            Path(args.parity_out).write_text(json.dumps(parity), encoding="utf8")
-            print(f"Saved parity fixture -> {args.parity_out}")
+            Path(target_path).write_text(json.dumps(parity, ensure_ascii=False), encoding="utf8")
+            print(f"Saved parity fixture (bb={bb}, id={cand['id']}) -> {target_path}")
+
+    emit_parity(args.parity_out, 0)
+    emit_parity(args.parity_base_out, 1)
 
 
 def main():
@@ -1006,10 +1241,19 @@ def main():
     p2.add_argument("--extra-sources", nargs="*", default=[])
     p2.add_argument("--extra-symbols", nargs="*", default=[])
     p2.add_argument("--token-embeds", required=True)
+    p2.add_argument("--extra-token-embeds", default="")
+    p2.add_argument("--dual-forms-raw", default="")
+    p2.add_argument("--dual-pid-raw", default="")
+    p2.add_argument("--dual-symbols-raw", default="")
+    p2.add_argument("--dual-extra-sources", nargs="*", default=[])
+    p2.add_argument("--dual-extra-symbols", nargs="*", default=[])
     p2.add_argument("--self-distill", default="")
     p2.add_argument("--extra-self-distill", nargs="*", default=[])
     p2.add_argument("--init-from", default="")
+    p2.add_argument("--ctx-gate-max", type=float, default=0.024)
     p2.add_argument("--parity-out", default="")
+    p2.add_argument("--parity-base-out", default="")
+    p2.add_argument("--config-out", default="")
     p2.add_argument("--out", nargs="+", required=True)
 
     args = ap.parse_args()

@@ -1,0 +1,20 @@
+[package]
+name = "zorogravity-ai"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Unified facade re-exporting zoro-cpu-kernels, zoro-runtime, zoro-model, and gravity-ocr"
+
+[dependencies]
+zoro-cpu-kernels = { path = "../zoro-cpu-kernels" }
+zoro-runtime = { path = "../zoro-runtime", default-features = false }
+zoro-model = { path = "../zoro-model", default-features = false }
+gravity-ocr = { path = "../gravity-ocr", default-features = false }
+
+[features]
+default = []
+vulkan = ["zoro-runtime/vulkan", "zoro-model/vulkan", "gravity-ocr/vulkan"]
+rocm = ["zoro-runtime/rocm", "zoro-model/rocm", "gravity-ocr/rocm"]
+cuda = ["zoro-runtime/cuda", "zoro-model/cuda", "gravity-ocr/cuda"]
+metal = ["zoro-runtime/metal", "zoro-model/metal", "gravity-ocr/metal"]

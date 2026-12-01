@@ -277,20 +277,47 @@ fn i32_array(v: &Json) -> gguf_file::Value {
     gguf_file::Value::Array(items)
 }
 
+#[derive(Clone, Debug, Default)]
+struct ConvertOpts {
+    model_name: Option<String>,
+    gocr_compat: bool,
+}
+
+impl ConvertOpts {
+    fn model_name<'a>(&'a self, arch: Arch) -> &'a str {
+        match (arch, self.model_name.as_deref()) {
+            (Arch::Gocr, Some(name)) => name,
+            _ => arch.name(),
+        }
+    }
+
+    fn arch_name<'a>(&'a self, arch: Arch) -> &'a str {
+        if arch == Arch::Gocr && self.gocr_compat {
+            "gocr"
+        } else {
+            self.model_name(arch)
+        }
+    }
+
+    fn mmproj_file(&self, arch: Arch) -> String {
+        format!("mmproj-{}-bf16.gguf", self.model_name(arch))
+    }
+}
+
 /// GGUF 메타데이터. 구조 값은 config 에서 옮기고, 원본 config 전문도 함께 넣습니다.
-fn metadata(arch: Arch, config: &Json, quant: Quant) -> Result<Vec<(String, gguf_file::Value)>> {
+fn metadata(arch: Arch, opts: &ConvertOpts, config: &Json, quant: Quant) -> Result<Vec<(String, gguf_file::Value)>> {
     use gguf_file::Value as V;
     if arch == Arch::Siglip2 {
         return siglip2_metadata(config, quant);
     }
     let t = if config["text_config"].is_object() { &config["text_config"] } else { config };
     let rp = &t["rope_parameters"];
-    let name = arch.name();
+    let name = opts.arch_name(arch);
     // 원본 config 가 선언한 구조 이름은 출처로만 기록합니다.
     let source = config["architectures"][0].as_str().unwrap_or("unknown");
     let mut m: Vec<(String, V)> = Vec::new();
     m.push(("general.architecture".into(), V::String(name.into())));
-    m.push(("general.name".into(), V::String(format!("zorogravity-{name}-{}", quant.tag()))));
+    m.push(("general.name".into(), V::String(format!("zorogravity-{}-{}", opts.model_name(arch).to_ascii_lowercase(), quant.tag()))));
     m.push((format!("{name}.block_count"), V::U32(cfg_u32(t, "num_hidden_layers")?)));
     m.push((format!("{name}.embedding_length"), V::U32(cfg_u32(t, "hidden_size")?)));
     m.push((format!("{name}.feed_forward_length"), V::U32(cfg_u32(t, "intermediate_size")?)));
@@ -315,7 +342,7 @@ fn metadata(arch: Arch, config: &Json, quant: Quant) -> Result<Vec<(String, gguf
         m.push((format!("{name}.ssm.inner_size"), V::U32(inner)));
     }
     m.push(("zorogravity.quant".into(), V::String(quant.label().into())));
-    m.push(("zorogravity.mmproj".into(), V::String(arch.mmproj_file())));
+    m.push(("zorogravity.mmproj".into(), V::String(opts.mmproj_file(arch))));
     m.push(("zorogravity.source_architecture".into(), V::String(source.into())));
     m.push(("zorogravity.source_config_json".into(), V::String(serde_json::to_string(config)?)));
     Ok(m)
@@ -348,9 +375,9 @@ fn mask_is_in_the_table(content: &gguf_file::Content) -> bool {
 
 /// mmproj 파일의 메타데이터. 구조 이름은 본 모델과 같고 `general.type` 으로 구별합니다.
 /// 텐서 이름은 원본(`model.visual.*`)을 그대로 두므로 llama.cpp 의 `clip` 형식과는 다릅니다.
-fn mmproj_metadata(arch: Arch, config: &Json) -> Result<Vec<(String, gguf_file::Value)>> {
+fn mmproj_metadata(arch: Arch, opts: &ConvertOpts, config: &Json) -> Result<Vec<(String, gguf_file::Value)>> {
     use gguf_file::Value as V;
-    let name = arch.name();
+    let name = opts.arch_name(arch);
     let v = &config["vision_config"];
     // 층 · 헤드 수의 이름은 모델마다 다르고, siglip2 는 패치 크기 등을 config 에 적지 않습니다.
     let depth = cfg_u32(v, "depth").or_else(|_| cfg_u32(v, "num_hidden_layers"))?;
@@ -358,7 +385,7 @@ fn mmproj_metadata(arch: Arch, config: &Json) -> Result<Vec<(String, gguf_file::
     let mut m: Vec<(String, V)> = vec![
         ("general.architecture".into(), V::String(name.into())),
         ("general.type".into(), V::String("mmproj".into())),
-        ("general.name".into(), V::String(format!("zorogravity-{name}-mmproj-bf16"))),
+        ("general.name".into(), V::String(format!("zorogravity-{}-mmproj-bf16", opts.model_name(arch).to_ascii_lowercase()))),
         (format!("{name}.vision.block_count"), V::U32(depth)),
         (format!("{name}.vision.embedding_length"), V::U32(cfg_u32(v, "hidden_size")?)),
         (format!("{name}.vision.feed_forward_length"), V::U32(cfg_u32(v, "intermediate_size")?)),
@@ -430,7 +457,7 @@ fn write_file(out: &Path, meta: &[(String, gguf_file::Value)], tensors: &[(Strin
     Ok(fs::metadata(out)?.len())
 }
 
-fn convert(dir: &Path, quant: Quant, out: &Path) -> Result<ConvertSummary> {
+fn convert(dir: &Path, quant: Quant, out: &Path, opts: &ConvertOpts) -> Result<ConvertSummary> {
     let config = read_config(dir)?;
     let arch = arch_of(&config)?;
     let mut tensors: Vec<(String, QTensor)> = Vec::new();
@@ -467,16 +494,16 @@ fn convert(dir: &Path, quant: Quant, out: &Path) -> Result<ConvertSummary> {
     }
     tensors.sort_by(|a, b| a.0.cmp(&b.0));
     vision.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut meta = metadata(arch, &config, quant)?;
+    let mut meta = metadata(arch, opts, &config, quant)?;
     meta.extend(block_diffusion_metadata(dir)?);
     // 차원을 합친 텐서는 비전 타워뿐입니다.
-    let mut vision_meta = mmproj_metadata(arch, &config)?;
+    let mut vision_meta = mmproj_metadata(arch, opts, &config)?;
     if !reshaped.is_empty() {
         let items = reshaped.into_iter().map(gguf_file::Value::String).collect();
         vision_meta.push(("zorogravity.reshaped_tensors".into(), gguf_file::Value::Array(items)));
     }
     let bytes = write_file(out, &meta, &tensors)?;
-    let path = out.with_file_name(arch.mmproj_file());
+    let path = out.with_file_name(opts.mmproj_file(arch));
     let size = write_file(&path, &vision_meta, &vision)?;
     Ok(ConvertSummary { tensors: tensors.len(), bytes, by_type, mmproj: (path, vision.len(), size) })
 }
@@ -545,7 +572,11 @@ fn verify(dir: &Path, gguf: &Path) -> Result<VerifySummary> {
     let mut reader = BufReader::new(File::open(gguf).with_context(|| format!("GGUF 를 열 수 없습니다: {}", gguf.display()))?);
     let content = gguf_file::Content::read(&mut reader)?;
     let dev = Device::Cpu;
-    let mmproj_path = gguf.with_file_name(arch.mmproj_file());
+    let mmproj_name = match content.metadata.get("zorogravity.mmproj") {
+        Some(gguf_file::Value::String(s)) => s.clone(),
+        _ => arch.mmproj_file(),
+    };
+    let mmproj_path = gguf.with_file_name(mmproj_name);
     let mut mmproj_reader = BufReader::new(File::open(&mmproj_path).with_context(|| format!("mmproj 를 열 수 없습니다: {}", mmproj_path.display()))?);
     let mmproj = gguf_file::Content::read(&mut mmproj_reader)?;
 
@@ -714,19 +745,23 @@ fn write_report(path: &Path, quant: Quant, v: &VerifySummary) -> Result<()> {
     Ok(())
 }
 
-fn auto(dir: &Path) -> Result<()> {
-    let name = dir
+fn auto(dir: &Path, mut opts: ConvertOpts) -> Result<()> {
+    let dir_name = dir
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .ok_or_else(|| anyhow!("모델 폴더 이름을 알 수 없습니다"))?;
     // siglip2 는 hidden 1152 가 Q4_K 블록(256)의 배수가 아니라서 q4 가 q8 과 같은 파일이 됩니다.
     let arch = arch_of(&read_config(dir)?)?;
+    if arch == Arch::Gocr && opts.model_name.is_none() {
+        opts.model_name = Some(dir_name.clone());
+    }
+    let name = opts.model_name.clone().unwrap_or(dir_name);
     let quants: &[Quant] = if arch == Arch::Siglip2 { &[Quant::Q8] } else { &[Quant::Q4, Quant::Q8] };
     let mut passed: BTreeMap<&str, bool> = BTreeMap::new();
     for &quant in quants {
         let out = dir.join(format!("{name}-{}.gguf", quant.tag()));
         println!("== {} 변환: {}", quant.label(), out.display());
-        convert(dir, quant, &out)?.print();
+        convert(dir, quant, &out, &opts)?.print();
         let v = verify(dir, &out)?;
         print_verify(quant.tag(), &v);
         write_report(&dir.join(format!("precision-{}.json", quant.tag())), quant, &v)?;
@@ -741,10 +776,11 @@ fn auto(dir: &Path) -> Result<()> {
     };
     println!("== 선택: {active} ({reason})");
     let record = json!({
-        "model": name,
+        "model": opts.model_name(arch),
+        "architecture": opts.arch_name(arch),
         "active": active,
         "file": format!("{name}-{active}.gguf"),
-        "mmproj": arch.mmproj_file(),
+        "mmproj": opts.mmproj_file(arch),
         "reason": reason,
         "q4_pass": q4_ok,
         "q8_pass": passed["q8"],
@@ -775,17 +811,42 @@ fn head(pt: &Path, out: &Path) -> Result<()> {
 
 fn usage() -> ! {
     eprintln!(
-        "사용법:\n  zorogravity-gguf prepare <모델 폴더>\n  zorogravity-gguf prepare-all [모델 루트]\n  zorogravity-gguf convert <모델 폴더> <q4|q8> <출력.gguf>\n  zorogravity-gguf verify  <모델 폴더> <파일.gguf> [보고서.json]\n  zorogravity-gguf auto    <모델 폴더>\n  zorogravity-gguf head    <jev_head.pt> <출력.safetensors>"
+        "사용법:\n  zorogravity-gguf prepare [--model-name <이름>] <모델 폴더>\n  zorogravity-gguf prepare-all [모델 루트]\n  zorogravity-gguf convert [--model-name <이름>] [--gocr-compat] <모델 폴더> <q4|q8> <출력.gguf>\n  zorogravity-gguf verify  <모델 폴더> <파일.gguf> [보고서.json]\n  zorogravity-gguf auto    [--model-name <이름>] [--gocr-compat] <모델 폴더>\n  zorogravity-gguf head    <jev_head.pt> <출력.safetensors>"
     );
     std::process::exit(2)
 }
 
+fn parse_opts(raw: &[String]) -> (ConvertOpts, Vec<String>) {
+    let mut opts = ConvertOpts::default();
+    let mut pos = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == "--gocr-compat" {
+            opts.gocr_compat = true;
+            i += 1;
+        } else if raw[i] == "--model-name" {
+            let Some(v) = raw.get(i + 1) else { usage() };
+            opts.model_name = Some(v.clone());
+            i += 2;
+        } else if let Some(v) = raw[i].strip_prefix("--model-name=") {
+            opts.model_name = Some(v.to_string());
+            i += 1;
+        } else {
+            pos.push(raw[i].clone());
+            i += 1;
+        }
+    }
+    (opts, pos)
+}
+
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("prepare") if args.len() == 3 => {
-            let dir = Path::new(&args[2]);
-            let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("GravityOCR-KO");
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let (opts, args) = parse_opts(&raw);
+    match args.first().map(String::as_str) {
+        Some("prepare") if args.len() == 2 => {
+            let dir = Path::new(&args[1]);
+            let fallback = dir.file_name().and_then(|s| s.to_str()).unwrap_or("GravityOCR-KO");
+            let name = opts.model_name.as_deref().unwrap_or(fallback);
             let mut last = u64::MAX;
             zorogravity_core::ai::prepare::prepare_model(dir, name, &mut |done, total, item| {
                 let pct = (done * 100 / total.max(1)).min(100);
@@ -795,32 +856,32 @@ fn main() -> Result<()> {
                 }
             })
         }
-        Some("prepare-all") if args.len() == 2 || args.len() == 3 => {
+        Some("prepare-all") if args.len() == 1 || args.len() == 2 => {
             let root = args
-                .get(2)
+                .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(zorogravity_core::ai::model_store::models_dir);
             zorogravity_core::ai::prepare::ensure_all(&root, &mut |m| println!("{m}"))
         }
-        Some("convert") if args.len() == 5 => {
-            let quant = Quant::parse(&args[3])?;
-            convert(Path::new(&args[2]), quant, Path::new(&args[4]))?.print();
+        Some("convert") if args.len() == 4 => {
+            let quant = Quant::parse(&args[2])?;
+            convert(Path::new(&args[1]), quant, Path::new(&args[3]), &opts)?.print();
             Ok(())
         }
-        Some("verify") if args.len() == 4 || args.len() == 5 => {
-            let dir = Path::new(&args[2]);
-            let gguf = Path::new(&args[3]);
+        Some("verify") if args.len() == 3 || args.len() == 4 => {
+            let dir = Path::new(&args[1]);
+            let gguf = Path::new(&args[2]);
             let v = verify(dir, gguf)?;
             let tag = gguf.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             print_verify(&tag, &v);
-            if let Some(report) = args.get(4) {
+            if let Some(report) = args.get(3) {
                 let quant = if tag.ends_with("q8") { Quant::Q8 } else { Quant::Q4 };
                 write_report(Path::new(report), quant, &v)?;
             }
             Ok(())
         }
-        Some("auto") if args.len() == 3 => auto(Path::new(&args[2])),
-        Some("head") if args.len() == 4 => head(Path::new(&args[2]), Path::new(&args[3])),
+        Some("auto") if args.len() == 2 => auto(Path::new(&args[1]), opts),
+        Some("head") if args.len() == 3 => head(Path::new(&args[1]), Path::new(&args[2])),
         _ => usage(),
     }
 }

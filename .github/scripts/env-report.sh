@@ -78,7 +78,7 @@ emit "gpu-sdk" "$g3"
 
 g4="$(
   root="${GITHUB_WORKSPACE:-.}/zoro-gravity"
-  [ -f "$root/app/dist/index.html" ] && echo "app/dist/index.html: present" || echo "app/dist/index.html: MISSING"
+  [ -f "$root/samples/govgraph/app/dist/index.html" ] && echo "samples/govgraph/app/dist/index.html: present" || echo "samples/govgraph/app/dist/index.html: MISSING"
   echo "rhwp path line: $(grep -c '^rhwp = { path' "$root/tools/hwp-builder/Cargo.toml" 2>/dev/null)"
   present "TEST_ARGS" "${TEST_ARGS:-}"
   present "APP_ARGS" "${APP_ARGS:-}"
