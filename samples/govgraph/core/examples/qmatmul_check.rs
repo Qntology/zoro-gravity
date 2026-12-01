@@ -18,7 +18,6 @@ use anyhow::Result;
 use candle_core::quantized::gguf_file::Content;
 use candle_core::quantized::{GgmlDType, QMatMul};
 use candle_core::{Device, Module, Tensor};
-use zorogravity_core::ai::gguf_model::load_active;
 use zorogravity_core::ai::model_store::model_dir;
 use zorogravity_core::ai::{accel, verify};
 
@@ -29,14 +28,15 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let dir = args.next().unwrap_or_else(|| model_dir("zoro").display().to_string());
     let dir = Path::new(&dir);
-    let path = match args.next() {
+    let device = accel::select_device()?;
+    let active = zorogravity_core::ai::gguf_model::load_active_on(dir, &device)?;
+    let (path, sidecar_path) = match args.next() {
         Some(tag) => {
             let name = dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            dir.join(format!("{name}-{tag}.gguf"))
+            (dir.join(format!("{name}-{tag}.gguf")), None)
         }
-        None => load_active(dir)?.path,
+        None => (active.path.clone(), active.sidecar.clone()),
     };
-    let device = accel::select_device()?;
     println!("모델 파일: {} · 장치: {}", path.display(), accel::backend_name(&device));
 
     let mut reader = BufReader::new(File::open(&path)?);
@@ -100,6 +100,55 @@ fn main() -> Result<()> {
                 "{name:<26} [{out_dim}x{in_dim}] {dtype:?} 행 {rows:>2}: 장치↔CPU {err:.1e} ({}) · 장치↔정확 {dev_vs_exact:.1e} · CPU↔정확 {cpu_vs_exact:.1e} · 장치 {dev_ms:.3} ms · CPU {cpu_ms:.3} ms",
                 if ok { "신뢰" } else { "CPU 로 대체" },
             );
+        }
+    }
+
+    if let Some(sc_path) = sidecar_path {
+        use zorogravity_core::ai::bonsai::BonsaiSidecar;
+        let sc = BonsaiSidecar::open(&sc_path)?;
+        let mut bases: Vec<(String, usize)> = sc
+            .bonsai_bases()
+            .iter()
+            .filter_map(|b| {
+                let d = sc.logical_dims(b)?;
+                Some((b.clone(), d[0] * d[1]))
+            })
+            .collect();
+        bases.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        bases.truncate(2);
+        println!("\n[Bonsai Q2_0_G128 사이드카: {}]", sc_path.display());
+        for (name, _) in bases {
+            let bw_cpu = sc.load_bonsai(&name, &Device::Cpu)?;
+            let bw_dev = sc.load_bonsai(&name, &device)?;
+            let (out_dim, in_dim) = bw_cpu.dims();
+            for rows in [1usize, 64] {
+                let x = Tensor::from_vec(verify::det_normal(rows * in_dim, 0x62_0000 + rows as u64), (rows, in_dim), &Device::Cpu)?;
+                let y_ref = bw_cpu.forward(&x)?;
+                let x_dev = x.to_device(&device)?;
+                let op = format!("bonsai/{name}/m{rows}");
+                let ok = verify::trusted(&device, &op, TOL, || {
+                    let y = bw_dev.forward(&x_dev)?.to_device(&Device::Cpu)?;
+                    verify::rel_err(&y, &y_ref)
+                });
+                let y_dev = bw_dev.forward(&x_dev)?.to_device(&Device::Cpu)?;
+                let err = verify::rel_err(&y_dev, &y_ref)?;
+                let iters = if rows == 1 { 50 } else { 10 };
+                let t = Instant::now();
+                for _ in 0..iters {
+                    black_box(bw_dev.forward(&x_dev)?);
+                }
+                black_box(bw_dev.forward(&x_dev)?.to_device(&Device::Cpu)?);
+                let dev_ms = t.elapsed().as_secs_f64() * 1e3 / (iters + 1) as f64;
+                let t = Instant::now();
+                for _ in 0..iters {
+                    black_box(bw_cpu.forward(&x)?);
+                }
+                let cpu_ms = t.elapsed().as_secs_f64() * 1e3 / iters as f64;
+                println!(
+                    "{name:<26} [{out_dim}x{in_dim}] BonsaiQ2 행 {rows:>2}: 장치↔CPU {err:.1e} ({}) · 장치 {dev_ms:.3} ms · CPU {cpu_ms:.3} ms",
+                    if ok { "신뢰" } else { "CPU 로 대체" },
+                );
+            }
         }
     }
     accel::finish_process(&device, 0);

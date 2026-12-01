@@ -55,6 +55,34 @@ impl JevHead {
         Self::from_tensors(get("q.weight")?, get("q.bias")?, get("k.weight")?, get("k.bias")?)
     }
 
+    /// 보정 스케일(`scale` 텐서, 없으면 `1/32`) 까지 함께 읽는 멀티모달 확장 로더 (`jev_av_head.safetensors`).
+    pub fn from_safetensors_calibrated(path: &Path) -> Result<Self> {
+        let t = candle_core::safetensors::load(path, &Device::Cpu)
+            .with_context(|| format!("jev_av_head 를 읽을 수 없습니다: {}", path.display()))?;
+        let get = |name: &str| -> Result<Tensor> {
+            Ok(t.get(name)
+                .with_context(|| format!("{name} 텐서가 없습니다"))?
+                .to_dtype(DType::F32)?)
+        };
+        let head = Self::from_tensors(get("q.weight")?, get("q.bias")?, get("k.weight")?, get("k.bias")?)?;
+        if let Some(scale_t) = t.get("scale") {
+            let sf = scale_t.to_dtype(DType::F32)?;
+            let scale = if sf.dims().is_empty() {
+                sf.to_scalar::<f32>()? as f64
+            } else {
+                sf.flatten_all()?.to_vec1::<f32>()?[0] as f64
+            };
+            head.with_scale(scale)
+        } else {
+            Ok(head)
+        }
+    }
+
+    /// 현재 점수 스케일 (`1/32` 기본 또는 재보정 값)
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
     /// 가중치 네 개로 헤드를 만듭니다. 가중치는 PyTorch 와 같은 [out, in] 모양입니다.
     pub fn from_tensors(q_w: Tensor, q_b: Tensor, k_w: Tensor, k_b: Tensor) -> Result<Self> {
         check_shape(&q_w, "q.weight", &[QK_DIM, HIDDEN])?;

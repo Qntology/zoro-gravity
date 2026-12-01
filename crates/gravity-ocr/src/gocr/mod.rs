@@ -813,6 +813,30 @@ impl GocrEngine {
 }
 
 impl GocrEngine {
+    /// 교정·증류 전용: 입력 이미지 + teacher 토큰열의 경계 층 `(x + m)`(해당 층 highway 적용 전)과 최종 정규화 은닉 상태 추출
+    pub fn trace_boundaries_teacher_forcing(
+        &self,
+        input: &GocrInput,
+        targets: &[u32],
+        boundaries: &[usize],
+    ) -> Result<(std::collections::HashMap<usize, Tensor>, Tensor)> {
+        let res_vec = self.run(std::slice::from_ref(input), |_, lang, ctx, weights, f| {
+            let dev = ctx.residency.device();
+            let p = lang.prefill(&f, dev)?;
+            let mut pos = p.pos.clone();
+            let fed = if targets.len() > 1 { &targets[..targets.len() - 1] } else { &[] };
+            pos.extend((0..fed.len() as u32).map(|i| [p.next_pos + i; 3]));
+            let x = if fed.is_empty() {
+                p.embeds.clone()
+            } else {
+                Tensor::cat(&[p.embeds.clone(), lang.embed(fed, dev)?], 0)?
+            };
+            let dec = lang.decoder(weights);
+            dec.forward_trace_boundaries(&KvCache::new(lang.cfg.n_layers), &x, &pos, AttnMode::Causal, boundaries)
+        })?;
+        res_vec.into_iter().next().ok_or_else(|| anyhow!("추적 결과가 비었습니다"))
+    }
+
     /// teacher forcing 진단: 입력마다 [`GocrLanguage::score`]. 비전 → 언어 단계 전환은 인식과 같습니다.
     pub fn score(&self, inputs: &[GocrInput], targets: &[Vec<u32>]) -> Result<Vec<Vec<(f32, u32)>>> {
         self.run(inputs, |i, lang, ctx, weights, f| lang.score(&lang.decoder(weights), &f, &targets[i], ctx.residency.device()))
@@ -919,11 +943,24 @@ pub fn open_variant(model_dir: &Path, residency: SharedResidency, max_tokens: us
     if !matches!(active.architecture.as_str(), "GravityOCR" | "GravityOCR-KO" | "gocr") {
         bail!("GravityOCR 모델 폴더가 아닙니다: {} ({})", model_dir.display(), active.architecture);
     }
-    open_paths(model_dir, &active.path, active.mmproj.as_deref(), residency, max_tokens, strategy)
+    open_paths_with_sidecar(model_dir, &active.path, active.mmproj.as_deref(), active.sidecar.as_deref(), residency, max_tokens, strategy)
 }
 
 /// 정해 둔 파일로 엽니다 (측정: BF16 기준 파일 등). 토크나이저 · 블록 디퓨전 설정은 `model_dir` 의 것입니다.
 pub fn open_paths(model_dir: &Path, path: &Path, mmproj: Option<&Path>, residency: SharedResidency, max_tokens: usize, strategy: Strategy) -> Result<GocrEngine> {
+    open_paths_with_sidecar(model_dir, path, mmproj, None, residency, max_tokens, strategy)
+}
+
+/// Ternary Bonsai 사이드카 경로를 명시해 `GocrEngine` 을 엽니다.
+pub fn open_paths_with_sidecar(
+    model_dir: &Path,
+    path: &Path,
+    mmproj: Option<&Path>,
+    sidecar: Option<&Path>,
+    residency: SharedResidency,
+    max_tokens: usize,
+    strategy: Strategy,
+) -> Result<GocrEngine> {
     let file = Arc::new(WeightFile::open(path)?);
     let cfg = Arc::new(GocrConfig::from_file(&file)?);
     let tokenizer = ModelTokenizer::from_file(&model_dir.join("tokenizer.json"))?;
@@ -938,6 +975,10 @@ pub fn open_paths(model_dir: &Path, path: &Path, mmproj: Option<&Path>, residenc
     let engine = OcrEngine::from_file(file, residency, vision, language)?.with_prepare(vision::PREPARE);
     let engine = match mmproj {
         Some(p) => engine.with_mmproj(Arc::new(WeightFile::open(p)?)),
+        None => engine,
+    };
+    let engine = match sidecar {
+        Some(p) => engine.with_sidecar(Arc::new(zoro_runtime::bonsai::BonsaiSidecar::open(p)?)),
         None => engine,
     };
     engine.announce();

@@ -207,7 +207,7 @@ fn parse_st_header(map: &[u8], shard: usize) -> Result<Vec<(String, StEntry)>> {
 
 fn arch_of(name: &str, config: &Json) -> Result<Arch> {
     match config["model_type"].as_str() {
-        Some("qwen3_5") => Ok(Arch::Zoro),
+        Some("qwen3_5") | Some("qwen3_5_text") => Ok(Arch::Zoro),
         Some("glm_ocr") => Ok(if name == "GravityOCR" { Arch::GravityOcr } else { Arch::GravityOcrKo }),
         other => bail!("지원하지 않는 model_type: {other:?}"),
     }
@@ -220,13 +220,18 @@ fn map_name(arch: Arch, hf: &str) -> Result<(String, Keep)> {
     let top = match hf {
         "model.language_model.embed_tokens.weight" => Some(("token_embd.weight", Keep::Linear)),
         "model.language_model.norm.weight" => Some(("output_norm.weight", Keep::Small)),
+        "model.embed_tokens.weight" if arch == Arch::Zoro => Some(("token_embd.weight", Keep::Linear)),
+        "model.norm.weight" if arch == Arch::Zoro => Some(("output_norm.weight", Keep::Small)),
         "lm_head.weight" => Some(("output.weight", Keep::Linear)),
         _ => None,
     };
     if let Some((n, k)) = top {
         return Ok((n.to_string(), k));
     }
-    if let Some(rest) = hf.strip_prefix("model.language_model.layers.") {
+    if let Some(rest) = hf
+        .strip_prefix("model.language_model.layers.")
+        .or_else(|| (arch == Arch::Zoro).then(|| hf.strip_prefix("model.layers.")).flatten())
+    {
         let (idx, suffix) = rest.split_once('.').ok_or_else(|| anyhow!("레이어 번호 파싱 실패: {hf}"))?;
         let mapped = match arch {
             Arch::Zoro => zoro_layer(suffix),
@@ -298,7 +303,13 @@ fn i32_array(v: &Json) -> candle_core::quantized::gguf_file::Value {
     candle_core::quantized::gguf_file::Value::Array(items)
 }
 
-fn main_metadata(arch: Arch, config: &Json, bf16_dir: &Path) -> Result<Vec<(String, candle_core::quantized::gguf_file::Value)>> {
+fn main_metadata(
+    arch: Arch,
+    config: &Json,
+    bf16_dir: &Path,
+    has_vision: bool,
+    quant_label: &str,
+) -> Result<Vec<(String, candle_core::quantized::gguf_file::Value)>> {
     use candle_core::quantized::gguf_file::Value as V;
     let t = if config["text_config"].is_object() { &config["text_config"] } else { config };
     let rp = &t["rope_parameters"];
@@ -306,7 +317,7 @@ fn main_metadata(arch: Arch, config: &Json, bf16_dir: &Path) -> Result<Vec<(Stri
     let source = config["architectures"][0].as_str().unwrap_or("unknown");
     let mut m: Vec<(String, V)> = Vec::new();
     m.push(("general.architecture".into(), V::String(name.into())));
-    m.push(("general.name".into(), V::String(format!("zorogravity-{}-q8", name.to_ascii_lowercase()))));
+    m.push(("general.name".into(), V::String(format!("zorogravity-{}-{}", name.to_ascii_lowercase(), quant_label.to_ascii_lowercase()))));
     m.push(("general.alignment".into(), V::U32(ALIGN as u32)));
     m.push((format!("{name}.block_count"), V::U32(cfg_u32(t, "num_hidden_layers")?)));
     m.push((format!("{name}.embedding_length"), V::U32(cfg_u32(t, "hidden_size")?)));
@@ -331,8 +342,10 @@ fn main_metadata(arch: Arch, config: &Json, bf16_dir: &Path) -> Result<Vec<(Stri
         let inner = cfg_u32(t, "linear_value_head_dim")? * cfg_u32(t, "linear_num_value_heads")?;
         m.push((format!("{name}.ssm.inner_size"), V::U32(inner)));
     }
-    m.push(("zorogravity.quant".into(), V::String("Q8_0".into())));
-    m.push(("zorogravity.mmproj".into(), V::String(arch.mmproj_file())));
+    m.push(("zorogravity.quant".into(), V::String(quant_label.into())));
+    if has_vision {
+        m.push(("zorogravity.mmproj".into(), V::String(arch.mmproj_file())));
+    }
     m.push(("zorogravity.source_architecture".into(), V::String(source.into())));
     m.push(("zorogravity.source_config_json".into(), V::String(serde_json::to_string(config)?)));
     let bd = bf16_dir.join("block_diffusion.json");
@@ -470,6 +483,9 @@ fn ggml_type_id(dtype: GgmlDType) -> Result<u32> {
         GgmlDType::F32 => 0,
         GgmlDType::F16 => 1,
         GgmlDType::Q8_0 => 8,
+        GgmlDType::Q4K => 12,
+        GgmlDType::Q5K => 13,
+        GgmlDType::Q6K => 14,
         GgmlDType::BF16 => 30,
         other => bail!("지원하지 않는 GGUF 형식: {other:?}"),
     })
@@ -525,7 +541,20 @@ fn decode_to_f32(dtype: StDtype, raw: &[u8]) -> Vec<f32> {
     }
 }
 
-fn quantize_q8_rows(rows_f32: Vec<f32>, rows: usize, cols: usize) -> Result<Vec<u8>> {
+struct TensorAudit {
+    dtype: GgmlDType,
+    bytes: u64,
+    rel_err: Option<f32>,
+    all_finite: bool,
+}
+
+fn quantize_rows(
+    rows_f32: Vec<f32>,
+    rows: usize,
+    cols: usize,
+    dtype: GgmlDType,
+    weights: Option<&[f32]>,
+) -> Result<Vec<u8>> {
     if rows == 0 {
         return Ok(Vec::new());
     }
@@ -536,23 +565,35 @@ fn quantize_q8_rows(rows_f32: Vec<f32>, rows: usize, cols: usize) -> Result<Vec<
         .into_par_iter()
         .map(|slice| {
             let n = slice.len() / cols;
-            let t = Tensor::from_slice(slice, (n, cols), &Device::Cpu)?;
-            let q = QTensor::quantize(&t, GgmlDType::Q8_0)?;
-            Ok(q.data()?.into_owned())
+            if dtype == GgmlDType::Q8_0 && weights.is_none() {
+                let t = Tensor::from_slice(slice, (n, cols), &Device::Cpu)?;
+                let q = QTensor::quantize(&t, GgmlDType::Q8_0)?;
+                Ok(q.data()?.into_owned())
+            } else {
+                crate::kquant::encode(slice, cols, dtype, weights)
+            }
         })
         .collect();
-    let mut out = Vec::with_capacity(rows * (cols / 32) * 34);
+    let mut out = Vec::with_capacity(rows * (cols / dtype.block_size()) * dtype.type_size());
     for part in encoded {
         out.extend_from_slice(&part?);
     }
     Ok(out)
 }
 
-fn stream_tensor_into(st: &StBundle, pt: &PlannedTensor, w: &mut Counting<BufWriter<File>>) -> Result<u64> {
+fn stream_tensor_into(
+    st: &StBundle,
+    pt: &PlannedTensor,
+    w: &mut Counting<BufWriter<File>>,
+    importance: Option<&[f32]>,
+    audit_precision: bool,
+) -> Result<(u64, TensorAudit)> {
     let e = st.entries.get(&pt.src_name).ok_or_else(|| anyhow!("원본 텐서 없음: {}", pt.src_name))?;
     let raw = st.raw(e);
     let total_elems: usize = pt.dims.iter().product();
     let start_at = w.at;
+    let mut rel_err = None;
+    let mut all_finite = true;
     match pt.dtype {
         GgmlDType::BF16 => {
             if e.dtype == StDtype::BF16 {
@@ -584,22 +625,65 @@ fn stream_tensor_into(st: &StBundle, pt: &PlannedTensor, w: &mut Counting<BufWri
                 }
             }
         }
-        GgmlDType::Q8_0 => {
+        GgmlDType::Q8_0 | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K => {
             let cols = *pt.dims.last().unwrap_or(&1);
-            if cols == 0 || !cols.is_multiple_of(32) || !total_elems.is_multiple_of(cols) {
-                bail!("{}: Q8_0 열 수 {cols} 오류 ({:?})", pt.gguf_name, pt.dims);
+            let bs = pt.dtype.block_size();
+            if cols == 0 || !cols.is_multiple_of(bs) || !total_elems.is_multiple_of(cols) {
+                bail!("{}: {:?} 열 수 {cols} 오류 ({:?})", pt.gguf_name, pt.dtype, pt.dims);
             }
             let rows = total_elems / cols;
             let row_src_bytes = cols * e.dtype.size();
+            let row_q_bytes = (cols / bs) * pt.dtype.type_size();
+            let col_w = importance.filter(|imp| imp.len() == cols);
+            let sample_rows: Vec<usize> = if audit_precision && rows > 0 {
+                let mut ids: Vec<usize> = (0..8).map(|k| k * (rows - 1) / 7).collect();
+                ids.dedup();
+                ids
+            } else {
+                Vec::new()
+            };
+            let mut orig_sample = Vec::with_capacity(sample_rows.len() * cols);
+            let mut q_sample = Vec::with_capacity(sample_rows.len() * row_q_bytes);
+            let mut sample_cursor = 0usize;
+
             let chunk_rows = (CHUNK_ELEMS / cols).max(1);
             let mut r0 = 0usize;
             while r0 < rows {
                 let n = chunk_rows.min(rows - r0);
                 let slice = &raw[r0 * row_src_bytes..(r0 + n) * row_src_bytes];
                 let f = decode_to_f32(e.dtype, slice);
-                let qbytes = quantize_q8_rows(f, n, cols)?;
+                if audit_precision && f.iter().any(|v| !v.is_finite()) {
+                    all_finite = false;
+                }
+                let need_samples = sample_cursor < sample_rows.len() && sample_rows[sample_cursor] < r0 + n;
+                let mut chunk_samples: Vec<(usize, Vec<f32>)> = Vec::new();
+                if need_samples {
+                    while sample_cursor < sample_rows.len() && sample_rows[sample_cursor] < r0 + n {
+                        let local_r = sample_rows[sample_cursor] - r0;
+                        chunk_samples.push((local_r, f[local_r * cols..(local_r + 1) * cols].to_vec()));
+                        sample_cursor += 1;
+                    }
+                }
+                let qbytes = quantize_rows(f, n, cols, pt.dtype, col_w)?;
+                if !chunk_samples.is_empty() {
+                    for (local_r, orig_row) in chunk_samples {
+                        orig_sample.extend_from_slice(&orig_row);
+                        q_sample.extend_from_slice(&qbytes[local_r * row_q_bytes..(local_r + 1) * row_q_bytes]);
+                    }
+                }
                 w.write_all(&qbytes)?;
                 r0 += n;
+            }
+            if !sample_rows.is_empty() {
+                let deq = crate::kquant::decode(pt.dtype, &q_sample, sample_rows.len(), cols)?;
+                if deq.iter().any(|v| !v.is_finite()) {
+                    all_finite = false;
+                }
+                let r = crate::kquant::rel(&deq, &orig_sample);
+                if !r.is_finite() {
+                    all_finite = false;
+                }
+                rel_err = Some(r);
             }
         }
         other => bail!("{}: 지원하지 않는 출력 형식 {other:?}", pt.gguf_name),
@@ -609,7 +693,7 @@ fn stream_tensor_into(st: &StBundle, pt: &PlannedTensor, w: &mut Counting<BufWri
         bail!("{}: 기록 {} 바이트 != 예상 {} 바이트", pt.gguf_name, wrote, pt.bytes());
     }
     pad(w)?;
-    Ok(wrote)
+    Ok((wrote, TensorAudit { dtype: pt.dtype, bytes: wrote, rel_err, all_finite }))
 }
 
 fn write_streaming_gguf(
@@ -617,12 +701,14 @@ fn write_streaming_gguf(
     path: &Path,
     meta: &[(String, candle_core::quantized::gguf_file::Value)],
     tensors: &[PlannedTensor],
+    imatrix: Option<&super::pyramid::Imatrix>,
+    audit_precision: bool,
     done_acc: &mut u64,
     total_all: u64,
     progress: &mut dyn FnMut(u64, u64, &str),
-) -> Result<u64> {
+) -> Result<(u64, Vec<TensorAudit>)> {
     let tmp = path.with_extension("gguf.part");
-    let result = (|| -> Result<u64> {
+    let result = (|| -> Result<(u64, Vec<TensorAudit>)> {
         let file = File::create(&tmp).with_context(|| format!("{} 를 만들 수 없습니다", tmp.display()))?;
         let mut w = Counting { inner: BufWriter::with_capacity(8 << 20, file), at: 0 };
         w.write_all(b"GGUF")?;
@@ -646,8 +732,11 @@ fn write_streaming_gguf(
             offset = (offset + t.bytes()).div_ceil(ALIGN) * ALIGN;
         }
         pad(&mut w)?;
+        let mut audits = Vec::with_capacity(tensors.len());
         for t in tensors {
-            let wrote = stream_tensor_into(st, t, &mut w)?;
+            let imp = imatrix.and_then(|m| m.get(&t.gguf_name)).map(Vec::as_slice);
+            let (wrote, audit) = stream_tensor_into(st, t, &mut w, imp, audit_precision)?;
+            audits.push(audit);
             *done_acc += wrote;
             progress(*done_acc, total_all, &t.gguf_name);
         }
@@ -655,12 +744,12 @@ fn write_streaming_gguf(
         let total_file_bytes = w.at;
         let inner = w.inner.into_inner().map_err(|e| anyhow!("{e}"))?;
         inner.sync_all()?;
-        Ok(total_file_bytes)
+        Ok((total_file_bytes, audits))
     })();
     match result {
-        Ok(sz) => {
+        Ok(res) => {
             replace_file_atomically(&tmp, path)?;
-            Ok(sz)
+            Ok(res)
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
@@ -757,9 +846,12 @@ pub fn is_ready(model_dir: &Path, name: &str) -> bool {
         return false;
     }
     let gguf_ok = fs::metadata(model_dir.join(&m.gguf_file)).is_ok_and(|x| x.len() == m.gguf_bytes && x.len() > 0);
-    let mm_ok = fs::metadata(model_dir.join(&m.mmproj_file)).is_ok_and(|x| x.len() == m.mmproj_bytes && x.len() > 0);
+    let mm_ok = m.mmproj_file.is_empty()
+        || fs::metadata(model_dir.join(&m.mmproj_file)).is_ok_and(|x| x.len() == m.mmproj_bytes && x.len() > 0);
     let tok_ok = fs::metadata(model_dir.join("tokenizer.json")).is_ok_and(|x| x.len() > 0);
-    let jev_ok = canon != "zoro" || fs::metadata(model_dir.join("jev_head.safetensors")).is_ok_and(|x| x.len() > 0);
+    let jev_ok = canon != "zoro"
+        || m.mmproj_file.is_empty()
+        || fs::metadata(model_dir.join("jev_head.safetensors")).is_ok_and(|x| x.len() > 0);
     gguf_ok && mm_ok && tok_ok && jev_ok && load_active(model_dir).is_ok()
 }
 
@@ -778,28 +870,33 @@ fn delete_bf16_shards(bf16_dir: &Path) {
     }
 }
 
-/// `model_dir/bf16/` 의 원본 HF safetensors 에서 런타임 GGUF · mmproj · 부속 파일을 스트리밍 생성합니다.
-pub fn prepare_model(model_dir: &Path, name: &str, progress: &mut dyn FnMut(u64, u64, &str)) -> Result<()> {
-    let _guard = PREPARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if is_ready(model_dir, name) {
-        if matches!(name, "GravityOCR" | "GravityOCR-KO" | "gocr") {
-            install_bundled_assets(model_dir)?;
-        }
-        return Ok(());
-    }
-    let bf16 = model_dir.join(DIR);
-    if !has_originals(model_dir) {
-        bail!("{} 에 원본 BF16 ({}/) 이 없습니다", model_dir.display(), DIR);
-    }
+struct PlannedBundle {
+    arch: Arch,
+    config: Json,
+    st: StBundle,
+    main_tensors: Vec<PlannedTensor>,
+    vision_tensors: Vec<PlannedTensor>,
+    reshaped: Vec<String>,
+    by_type: BTreeMap<String, usize>,
+    by_type_bytes: BTreeMap<String, u64>,
+}
+
+fn plan_bundle_with(
+    bf16: &Path,
+    name: &str,
+    linear_dtype: GgmlDType,
+    linear_rule: Option<super::pyramid::Rule>,
+) -> Result<PlannedBundle> {
     let config_text = fs::read_to_string(bf16.join("config.json")).context("bf16/config.json 을 읽을 수 없습니다")?;
     let config: Json = serde_json::from_str(&config_text)?;
     let arch = arch_of(name, &config)?;
-    let st = StBundle::open(&bf16)?;
+    let st = StBundle::open(bf16)?;
 
     let mut main_tensors: Vec<PlannedTensor> = Vec::new();
     let mut vision_tensors: Vec<PlannedTensor> = Vec::new();
     let mut reshaped: Vec<String> = Vec::new();
     let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_type_bytes: BTreeMap<String, u64> = BTreeMap::new();
 
     for hf_name in st.names() {
         let e = &st.entries[&hf_name];
@@ -819,10 +916,17 @@ pub fn prepare_model(model_dir: &Path, name: &str, progress: &mut dyn FnMut(u64,
             Keep::Linear => {
                 if dims.len() != 2 || dims[0] < 64 {
                     GgmlDType::F32
-                } else if dims[1].is_multiple_of(32) {
-                    GgmlDType::Q8_0
                 } else {
-                    GgmlDType::BF16
+                    let wanted = linear_rule.and_then(|rule| rule(&gguf_name)).unwrap_or(linear_dtype);
+                    if dims[1].is_multiple_of(wanted.block_size()) {
+                        wanted
+                    } else if dims[1].is_multiple_of(linear_dtype.block_size()) {
+                        linear_dtype
+                    } else if dims[1].is_multiple_of(32) {
+                        GgmlDType::Q8_0
+                    } else {
+                        GgmlDType::BF16
+                    }
                 }
             }
         };
@@ -830,28 +934,164 @@ pub fn prepare_model(model_dir: &Path, name: &str, progress: &mut dyn FnMut(u64,
         if keep == Keep::Vision {
             vision_tensors.push(pt);
         } else {
-            *by_type.entry(format!("{dtype:?}")).or_default() += 1;
+            let key = format!("{dtype:?}");
+            *by_type.entry(key.clone()).or_default() += 1;
+            *by_type_bytes.entry(key).or_default() += pt.bytes();
             main_tensors.push(pt);
         }
     }
     main_tensors.sort_by(|a, b| a.gguf_name.cmp(&b.gguf_name));
     vision_tensors.sort_by(|a, b| a.gguf_name.cmp(&b.gguf_name));
+    Ok(PlannedBundle { arch, config, st, main_tensors, vision_tensors, reshaped, by_type, by_type_bytes })
+}
 
-    let main_meta = main_metadata(arch, &config, &bf16)?;
-    let vision_meta = mmproj_metadata(arch, &config, reshaped)?;
+/// 원본 BF16 safetensors 디렉토리(`bf16_dir`)를 지정한 양자화 형식(`Q8_0`, `Q4K` 등)의 GGUF 파일로 스트리밍 변환합니다.
+pub fn export_gguf_variant(
+    bf16_dir: &Path,
+    model_name: &str,
+    out_gguf: &Path,
+    linear_dtype: GgmlDType,
+    progress: &mut dyn FnMut(u64, u64, &str),
+) -> Result<(u64, Json)> {
+    let plan = plan_bundle_with(bf16_dir, model_name, linear_dtype, None)?;
+    let has_vision = !plan.vision_tensors.is_empty();
+    let qlabel = format!("{linear_dtype:?}");
+    let main_meta = main_metadata(plan.arch, &plan.config, bf16_dir, has_vision, &qlabel)?;
+    let total_bytes: u64 = plan.main_tensors.iter().map(PlannedTensor::bytes).sum();
+    let mut done_acc = 0u64;
+    progress(0, total_bytes.max(1), "GGUF 변환 중");
+    let (gguf_bytes, _) = write_streaming_gguf(&plan.st, out_gguf, &main_meta, &plan.main_tensors, None, false, &mut done_acc, total_bytes, progress)?;
+    let stats = json!({
+        "model": plan.arch.model_name(),
+        "architecture": plan.arch.arch_str(),
+        "quant": qlabel,
+        "tensors": plan.main_tensors.len(),
+        "vision_tensors": plan.vision_tensors.len(),
+        "gguf_bytes": gguf_bytes,
+        "by_type": plan.by_type,
+        "by_type_bytes": plan.by_type_bytes,
+    });
+    progress(total_bytes.max(1), total_bytes.max(1), "GGUF 변환 완료");
+    Ok((gguf_bytes, stats))
+}
 
-    let total_bytes: u64 = main_tensors.iter().map(PlannedTensor::bytes).sum::<u64>()
-        + vision_tensors.iter().map(PlannedTensor::bytes).sum::<u64>();
+/// 원본 BF16 safetensors 디렉토리(`bf16_dir`)에서 피라미드 양자화 배분(`pyr`)대로 단일 패스 스트리밍 GGUF 를 생성하고,
+/// 텐서별 BF16 대비 표본 상대오차와 유한성 검증 통계를 함께 돌려줍니다 (재양자화 없음).
+pub fn export_gguf_pyramid(
+    bf16_dir: &Path,
+    model_name: &str,
+    out_gguf: &Path,
+    pyr: &super::pyramid::Plan,
+    imatrix: Option<&super::pyramid::Imatrix>,
+    progress: &mut dyn FnMut(u64, u64, &str),
+) -> Result<(u64, Json)> {
+    use candle_core::quantized::gguf_file::Value as V;
+    if pyr.head.is_some() {
+        bail!("{}: zoro 계열 피라미드 내보내기는 파일 행 자르기(head plan)를 쓰지 않습니다", pyr.name);
+    }
+    let plan = plan_bundle_with(bf16_dir, model_name, GgmlDType::Q8_0, Some(pyr.text))?;
+    let has_vision = !plan.vision_tensors.is_empty();
+    let qlabel = format!("pyramid:{}", pyr.name);
+    let mut main_meta = main_metadata(plan.arch, &plan.config, bf16_dir, has_vision, &qlabel)?;
+    main_meta.push((super::pyramid::META_PLAN.into(), V::String(pyr.name.into())));
+    main_meta.push((super::pyramid::META_SOURCE.into(), V::String("bf16".into())));
+    main_meta.push((super::pyramid::META_RECIPE.into(), V::U32(super::pyramid::RECIPE)));
+    main_meta.push(("blueprint.pyramid.imatrix".into(), V::U32(imatrix.map_or(0, |m| m.len() as u32))));
+
+    let total_bytes: u64 = plan.main_tensors.iter().map(PlannedTensor::bytes).sum();
+    let mut done_acc = 0u64;
+    progress(0, total_bytes.max(1), "피라미드 GGUF 변환 중");
+    let (gguf_bytes, audits) =
+        write_streaming_gguf(&plan.st, out_gguf, &main_meta, &plan.main_tensors, imatrix, true, &mut done_acc, total_bytes, progress)?;
+
+    let mut per_dtype: BTreeMap<String, (usize, u64, f32, f64, usize)> = BTreeMap::new();
+    let (mut max_err, mut sum_err, mut err_n, mut all_finite) = (0f32, 0f64, 0usize, true);
+    for a in &audits {
+        all_finite &= a.all_finite;
+        let e = per_dtype.entry(format!("{:?}", a.dtype)).or_insert((0, 0, 0.0, 0.0, 0));
+        e.0 += 1;
+        e.1 += a.bytes;
+        if let Some(r) = a.rel_err {
+            e.2 = e.2.max(r);
+            e.3 += r as f64;
+            e.4 += 1;
+            max_err = max_err.max(r);
+            sum_err += r as f64;
+            err_n += 1;
+        }
+    }
+    let by_dtype_rel_err: BTreeMap<String, Json> = per_dtype
+        .into_iter()
+        .map(|(k, (count, bytes, max_r, sum_r, rn))| {
+            (
+                k,
+                json!({
+                    "count": count,
+                    "bytes": bytes,
+                    "max_weight_rel_err": (rn > 0).then_some(max_r),
+                    "mean_weight_rel_err": (rn > 0).then_some(sum_r / rn as f64),
+                }),
+            )
+        })
+        .collect();
+
+    let stats = json!({
+        "model": plan.arch.model_name(),
+        "architecture": plan.arch.arch_str(),
+        "quant": qlabel,
+        "plan": pyr.name,
+        "recipe": super::pyramid::RECIPE,
+        "source": "bf16",
+        "imatrix_tensors": imatrix.map_or(0, |m| m.len()),
+        "tensors": plan.main_tensors.len(),
+        "vision_tensors": plan.vision_tensors.len(),
+        "gguf_bytes": gguf_bytes,
+        "by_type": plan.by_type,
+        "by_type_bytes": plan.by_type_bytes,
+        "by_dtype_rel_err": by_dtype_rel_err,
+        "max_weight_rel_err": max_err,
+        "mean_weight_rel_err": sum_err / err_n.max(1) as f64,
+        "all_finite": all_finite,
+    });
+    progress(total_bytes.max(1), total_bytes.max(1), "피라미드 GGUF 변환 완료");
+    Ok((gguf_bytes, stats))
+}
+
+/// `model_dir/bf16/` 의 원본 HF safetensors 에서 런타임 GGUF · mmproj · 부속 파일을 스트리밍 생성합니다.
+pub fn prepare_model(model_dir: &Path, name: &str, progress: &mut dyn FnMut(u64, u64, &str)) -> Result<()> {
+    let _guard = PREPARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if is_ready(model_dir, name) {
+        if matches!(name, "GravityOCR" | "GravityOCR-KO" | "gocr") {
+            install_bundled_assets(model_dir)?;
+        }
+        return Ok(());
+    }
+    let bf16 = model_dir.join(DIR);
+    if !has_originals(model_dir) {
+        bail!("{} 에 원본 BF16 ({}/) 이 없습니다", model_dir.display(), DIR);
+    }
+    let plan = plan_bundle_with(&bf16, name, GgmlDType::Q8_0, None)?;
+    let arch = plan.arch;
+    let has_vision = !plan.vision_tensors.is_empty();
+
+    let main_meta = main_metadata(arch, &plan.config, &bf16, has_vision, "Q8_0")?;
+    let total_bytes: u64 = plan.main_tensors.iter().map(PlannedTensor::bytes).sum::<u64>()
+        + plan.vision_tensors.iter().map(PlannedTensor::bytes).sum::<u64>();
     let mut done_acc = 0u64;
     progress(0, total_bytes.max(1), "준비 중");
 
     let gguf_file = arch.gguf_file();
-    let mmproj_file = arch.mmproj_file();
     let gguf_path = model_dir.join(&gguf_file);
-    let mmproj_path = model_dir.join(&mmproj_file);
+    let (gguf_bytes, _) = write_streaming_gguf(&plan.st, &gguf_path, &main_meta, &plan.main_tensors, None, false, &mut done_acc, total_bytes, progress)?;
 
-    let gguf_bytes = write_streaming_gguf(&st, &gguf_path, &main_meta, &main_tensors, &mut done_acc, total_bytes, progress)?;
-    let mmproj_bytes = write_streaming_gguf(&st, &mmproj_path, &vision_meta, &vision_tensors, &mut done_acc, total_bytes, progress)?;
+    let (mmproj_file, mmproj_bytes) = if has_vision {
+        let mf = arch.mmproj_file();
+        let vision_meta = mmproj_metadata(arch, &plan.config, plan.reshaped)?;
+        let (mb, _) = write_streaming_gguf(&plan.st, &model_dir.join(&mf), &vision_meta, &plan.vision_tensors, None, false, &mut done_acc, total_bytes, progress)?;
+        (mf, mb)
+    } else {
+        (String::new(), 0u64)
+    };
 
     let tok_src = bf16.join("tokenizer.json");
     if tok_src.is_file() {
@@ -874,10 +1114,10 @@ pub fn prepare_model(model_dir: &Path, name: &str, progress: &mut dyn FnMut(u64,
         "model": arch.model_name(),
         "active": "q8",
         "file": gguf_file,
-        "mmproj": mmproj_file,
+        "mmproj": (!mmproj_file.is_empty()).then_some(mmproj_file.as_str()),
         "reason": "원본 BF16에서 로컬 Q8_0 GGUF로 변환했습니다",
         "q8_pass": true,
-        "by_type": by_type,
+        "by_type": plan.by_type,
     });
     let active_tmp = model_dir.join("active.json.tmp");
     fs::write(&active_tmp, serde_json::to_string_pretty(&record)?)?;
@@ -1020,6 +1260,137 @@ mod tests {
 
         delete_bf16_shards(&dir.0.join(DIR));
         assert!(is_ready(&dir.0, "GravityOCR-KO"));
+        Ok(())
+    }
+
+    #[test]
+    fn streams_text_only_zoro_qwen3_5_text_q8_and_q4k() -> Result<()> {
+        let dir = TempDir::new("prep-zoro-text");
+        let bf16 = dir.0.join(DIR);
+        fs::create_dir_all(&bf16)?;
+        let cfg = json!({
+            "architectures": ["Qwen3_5ForCausalLM"],
+            "model_type": "qwen3_5_text",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "vocab_size": 256,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-6,
+            "full_attention_interval": 4,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 64,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_value_head_dim": 64,
+            "rope_parameters": { "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25, "rope_theta": 10000000.0 }
+        });
+        fs::write(bf16.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+        fs::write(bf16.join("tokenizer.json"), r#"{"version":"1.0","model":{"vocab":{"a":0}}}"#)?;
+        fs::write(bf16.join("block_diffusion.json"), r#"{"bd_size":8,"mask_id":248077}"#)?;
+
+        let mut st: HashMap<String, Tensor> = HashMap::new();
+        let make = |rows: usize, cols: usize| -> Tensor {
+            let v: Vec<f32> = (0..rows * cols).map(|i| ((i % 29) as f32 - 14.0) * 0.02).collect();
+            Tensor::from_vec(v, (rows, cols), &Device::Cpu).unwrap().to_dtype(DType::BF16).unwrap()
+        };
+        let make1 = |n: usize, val: f32| -> Tensor { Tensor::from_vec(vec![val; n], n, &Device::Cpu).unwrap().to_dtype(DType::BF16).unwrap() };
+        st.insert("model.embed_tokens.weight".into(), make(256, 256));
+        st.insert("model.norm.weight".into(), make1(256, 1.0));
+        st.insert("lm_head.weight".into(), make(256, 256));
+        st.insert("model.layers.0.input_layernorm.weight".into(), make1(256, 1.0));
+        st.insert("model.layers.0.linear_attn.A_log".into(), make1(4, -2.0));
+        st.insert("model.layers.0.linear_attn.in_proj_qkv.weight".into(), make(512, 256));
+        st.insert("model.layers.0.mlp.down_proj.weight".into(), make(256, 512));
+        candle_core::safetensors::save(&st, bf16.join("model.safetensors"))?;
+
+        prepare_model(&dir.0, "zoro", &mut |_, _, _| {})?;
+        assert!(is_ready(&dir.0, "zoro"));
+        let active = load_active(&dir.0)?;
+        assert_eq!(active.mmproj, None);
+        let q8 = WeightFile::open(&active.path)?;
+        assert_eq!(q8.info("token_embd.weight")?.dtype, GgmlDType::Q8_0);
+        assert_eq!(q8.info("blk.0.ssm_a")?.dtype, GgmlDType::F32);
+
+        let q4_path = dir.0.join("zoro-q4.gguf");
+        let (bytes, stats) = export_gguf_variant(&bf16, "zoro", &q4_path, GgmlDType::Q4K, &mut |_, _, _| {})?;
+        assert!(bytes > 0 && stats["quant"] == "Q4K");
+        let q4 = WeightFile::open(&q4_path)?;
+        assert_eq!(q4.info("blk.0.attn_qkv.weight")?.dtype, GgmlDType::Q4K);
+        assert_eq!(q4.read_dense("blk.0.attn_qkv.weight", &Device::Cpu, DType::F32)?.dims(), &[512, 256]);
+        Ok(())
+    }
+
+    #[test]
+    fn streams_text_only_zoro_pyramid_with_precision_stats() -> Result<()> {
+        let dir = TempDir::new("prep-zoro-pyr");
+        let bf16 = dir.0.join(DIR);
+        fs::create_dir_all(&bf16)?;
+        let cfg = json!({
+            "architectures": ["Qwen3_5ForCausalLM"],
+            "model_type": "qwen3_5_text",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 12,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "vocab_size": 256,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-6,
+            "full_attention_interval": 4,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 64,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_value_head_dim": 64,
+            "rope_parameters": { "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25, "rope_theta": 10000000.0 }
+        });
+        fs::write(bf16.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+        fs::write(bf16.join("tokenizer.json"), r#"{"version":"1.0","model":{"vocab":{"a":0}}}"#)?;
+        fs::write(bf16.join("block_diffusion.json"), r#"{"bd_size":8,"mask_id":248077}"#)?;
+
+        let mut st: HashMap<String, Tensor> = HashMap::new();
+        let make = |rows: usize, cols: usize| -> Tensor {
+            let v: Vec<f32> = (0..rows * cols).map(|i| ((i % 29) as f32 - 14.0) * 0.02).collect();
+            Tensor::from_vec(v, (rows, cols), &Device::Cpu).unwrap().to_dtype(DType::BF16).unwrap()
+        };
+        let make1 = |n: usize, val: f32| -> Tensor { Tensor::from_vec(vec![val; n], n, &Device::Cpu).unwrap().to_dtype(DType::BF16).unwrap() };
+        st.insert("model.embed_tokens.weight".into(), make(256, 256));
+        st.insert("model.norm.weight".into(), make1(256, 1.0));
+        st.insert("lm_head.weight".into(), make(256, 256));
+        st.insert("model.layers.0.input_layernorm.weight".into(), make1(256, 1.0));
+        st.insert("model.layers.0.linear_attn.A_log".into(), make1(4, -2.0));
+        st.insert("model.layers.0.mlp.down_proj.weight".into(), make(256, 512));
+        st.insert("model.layers.10.linear_attn.in_proj_qkv.weight".into(), make(512, 256));
+        st.insert("model.layers.10.mlp.gate_proj.weight".into(), make(512, 256));
+        st.insert("model.layers.10.mlp.down_proj.weight".into(), make(256, 512));
+        candle_core::safetensors::save(&st, bf16.join("model.safetensors"))?;
+
+        let plan = crate::pyramid::zoro_plan("zoro-safe").unwrap();
+        let pyr_path = dir.0.join("zoro-pyramid.gguf");
+        let (bytes, stats) = export_gguf_pyramid(&bf16, "zoro", &pyr_path, &plan, None, &mut |_, _, _| {})?;
+        assert!(bytes > 0);
+        assert_eq!(stats["plan"], "zoro-safe");
+        assert_eq!(stats["quant"], "pyramid:zoro-safe");
+        assert_eq!(stats["all_finite"], true);
+        let max_err = stats["max_weight_rel_err"].as_f64().unwrap();
+        assert!(max_err > 0.0 && max_err < 0.05, "unexpected max_weight_rel_err={max_err}");
+
+        let f = WeightFile::open(&pyr_path)?;
+        assert_eq!(f.meta_str(crate::pyramid::META_PLAN)?, "zoro-safe");
+        assert_eq!(f.meta_str(crate::pyramid::META_SOURCE)?, "bf16");
+        assert_eq!(f.info("token_embd.weight")?.dtype, GgmlDType::Q8_0);
+        assert_eq!(f.info("output.weight")?.dtype, GgmlDType::Q8_0);
+        assert_eq!(f.info("blk.0.ffn_down.weight")?.dtype, GgmlDType::Q8_0);
+        assert_eq!(f.info("blk.10.attn_qkv.weight")?.dtype, GgmlDType::Q8_0);
+        assert_eq!(f.info("blk.10.ffn_gate.weight")?.dtype, GgmlDType::Q6K);
+        assert_eq!(f.info("blk.10.ffn_down.weight")?.dtype, GgmlDType::Q8_0);
+        assert_eq!(f.info("blk.0.ssm_a")?.dtype, GgmlDType::F32);
+        assert_eq!(f.read_dense("blk.10.ffn_gate.weight", &Device::Cpu, DType::F32)?.dims(), &[512, 256]);
         Ok(())
     }
 }

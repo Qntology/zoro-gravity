@@ -1,5 +1,7 @@
-//! Zoro-1 텍스트 · 멀티모달 백본 및 JEV 포인터 판단 라이브러리 (`zoro-model`).
+//! Zoro-1 텍스트 · 멀티모달 백본, 신호 스템(FISHER), AV 브리지 및 JEV 포인터 판단 라이브러리 (`zoro-model`).
 
+pub mod av_bridge;
+pub mod fisher_stem;
 pub mod jev_head;
 pub mod pointer;
 pub mod writer;

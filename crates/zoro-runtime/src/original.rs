@@ -108,21 +108,8 @@ fn gocr_name(name: &str) -> Option<String> {
     Some(format!("{lm}.layers.{i}.{part}.weight"))
 }
 
-/// zoro (Qwen3.5-4B 바탕, `Qwen3_5ForConditionalGeneration`): 층 32개 = 선형 주의(Gated DeltaNet) 24 · 전체 주의 8 (4층마다).
-/// 출력 투영은 입력 임베딩과 묶여 있습니다 (`tie_word_embeddings`). 비전(mmproj)은 원본 이름 그대로입니다.
-/// 대응은 2차원 가중치와 정규화까지 적습니다. `ssm_a`(= −exp(A_log)) 처럼 값을 바꿔 저장한 텐서는 적지 않습니다 (양자화하지 않음).
-fn zoro_name(name: &str) -> Option<String> {
-    if name.starts_with("model.visual.") {
-        return Some(name.to_string());
-    }
-    let lm = "model.language_model";
-    match name {
-        "token_embd.weight" => return Some(format!("{lm}.embed_tokens.weight")),
-        "output_norm.weight" => return Some(format!("{lm}.norm.weight")),
-        _ => {}
-    }
-    let (i, role) = block_role(name)?;
-    let part = match role {
+fn zoro_part(role: &str) -> Option<&'static str> {
+    Some(match role {
         "attn_norm" => "input_layernorm",
         "post_attention_norm" => "post_attention_layernorm",
         "ffn_gate" => "mlp.gate_proj",
@@ -144,8 +131,42 @@ fn zoro_name(name: &str) -> Option<String> {
         "ssm_conv1d" => "linear_attn.conv1d",
         "ssm_norm" => "linear_attn.norm",
         _ => return None,
-    };
-    Some(format!("{lm}.layers.{i}.{part}.weight"))
+    })
+}
+
+/// zoro (Qwen3.5-4B 바탕, `Qwen3_5ForConditionalGeneration` / `Qwen3_5ForCausalLM`): 층 32개 = 선형 주의(Gated DeltaNet) 24 · 전체 주의 8 (4층마다).
+/// 출력 투영은 입력 임베딩과 묶여 있습니다 (`tie_word_embeddings`, 텍스트 전용 모델에는 `lm_head.weight` 가 함께 있을 수 있음).
+/// 비전(mmproj)은 원본 이름 그대로입니다. `ssm_a`(= −exp(A_log)) 처럼 값을 바꿔 저장한 텐서는 적지 않습니다 (양자화하지 않음).
+fn zoro_name(name: &str) -> Option<String> {
+    zoro_candidates(name).into_iter().next()
+}
+
+fn zoro_candidates(name: &str) -> Vec<String> {
+    if name.starts_with("model.visual.") {
+        return vec![name.to_string()];
+    }
+    match name {
+        "token_embd.weight" => {
+            return vec!["model.language_model.embed_tokens.weight".into(), "model.embed_tokens.weight".into()]
+        }
+        "output_norm.weight" => {
+            return vec!["model.language_model.norm.weight".into(), "model.norm.weight".into()]
+        }
+        "output.weight" => {
+            return vec![
+                "lm_head.weight".into(),
+                "model.language_model.embed_tokens.weight".into(),
+                "model.embed_tokens.weight".into(),
+            ]
+        }
+        _ => {}
+    }
+    let Some((i, role)) = block_role(name) else { return Vec::new() };
+    let Some(part) = zoro_part(role) else { return Vec::new() };
+    vec![
+        format!("model.language_model.layers.{i}.{part}.weight"),
+        format!("model.layers.{i}.{part}.weight"),
+    ]
 }
 
 /// 원본 safetensors 묶음 (조각 여러 개면 함께)
@@ -212,6 +233,18 @@ impl Original {
     }
 
     fn entry(&self, gguf: &str) -> Result<(&Entry, String)> {
+        if self.family == Family::Zoro {
+            let candidates = zoro_candidates(gguf);
+            if candidates.is_empty() {
+                bail!("{gguf}: 원본 대응표에 없는 텐서입니다");
+            }
+            for name in &candidates {
+                if let Some(e) = self.entries.get(name) {
+                    return Ok((e, name.clone()));
+                }
+            }
+            bail!("{gguf}: 원본에 {} 이 없습니다 ({})", candidates.join(" 또는 "), self.dir.display());
+        }
         let name = self.family.source_name(gguf).ok_or_else(|| anyhow!("{gguf}: 원본 대응표에 없는 텐서입니다"))?;
         let e = self.entries.get(&name).ok_or_else(|| anyhow!("{gguf}: 원본에 {name} 이 없습니다 ({})", self.dir.display()))?;
         Ok((e, name))
@@ -434,5 +467,40 @@ mod tests {
         assert_eq!(gocr_name("blk.0.post_attn_norm.weight").as_deref(), Some("model.language_model.layers.0.post_self_attn_layernorm.weight"));
         assert_eq!(gocr_name("model.visual.blocks.3.attn.qkv.weight").as_deref(), Some("model.visual.blocks.3.attn.qkv.weight"));
         assert_eq!(gocr_name("blk.0.unknown.weight"), None);
+    }
+
+    #[test]
+    fn zoro_names_support_both_vlm_and_text_only_qwen3_5() -> Result<()> {
+        let dir_vlm = TempDir::new("orig-zoro-vlm");
+        write_st(
+            &dir_vlm.0.join("model.safetensors"),
+            &[
+                ("model.language_model.embed_tokens.weight", vec![4, 4], vec![0.1; 16]),
+                ("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", vec![4, 4], vec![0.2; 16]),
+            ],
+        );
+        let o_vlm = Original::open(&dir_vlm.0, Family::Zoro)?;
+        assert!(o_vlm.has("token_embd.weight"));
+        assert!(o_vlm.has("blk.0.attn_qkv.weight"));
+        assert_eq!(o_vlm.rows("blk.0.attn_qkv.weight", 0, 1)?.len(), 4);
+
+        let dir_txt = TempDir::new("orig-zoro-txt");
+        write_st(
+            &dir_txt.0.join("model.safetensors"),
+            &[
+                ("model.embed_tokens.weight", vec![4, 4], vec![0.3; 16]),
+                ("lm_head.weight", vec![4, 4], vec![0.4; 16]),
+                ("model.norm.weight", vec![4], vec![1.0; 4]),
+                ("model.layers.3.self_attn.q_proj.weight", vec![4, 4], vec![0.5; 16]),
+            ],
+        );
+        let o_txt = Original::open(&dir_txt.0, Family::Zoro)?;
+        assert!(o_txt.has("token_embd.weight"));
+        assert!(o_txt.has("output.weight"));
+        assert!(o_txt.has("output_norm.weight"));
+        assert!(o_txt.has("blk.3.attn_q.weight"));
+        assert_eq!(o_txt.shape("blk.3.attn_q.weight")?, vec![4, 4]);
+        assert!(!o_txt.has("blk.3.unknown.weight"));
+        Ok(())
     }
 }

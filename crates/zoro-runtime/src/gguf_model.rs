@@ -24,6 +24,8 @@ pub struct ActiveModel {
     pub path: PathBuf,
     /// 비전 타워를 따로 둔 파일 (`mmproj-*.gguf`). 없으면 비전 타워도 `path` 에 있습니다.
     pub mmproj: Option<PathBuf>,
+    /// Ternary Bonsai `Q2_0_G128` + `BF16` 구제 · 경계 하이웨이 보조 파일 (`*-sidecar-bf16.safetensors`).
+    pub sidecar: Option<PathBuf>,
     /// GGUF 의 `general.architecture` (`zoro`, `gocr`, `siglip2`)
     pub architecture: String,
     pub block_count: u32,
@@ -35,6 +37,15 @@ impl ActiveModel {
     /// 비전 타워 파일을 엽니다. 매핑만 하고 텐서는 비전 단계에서 읽습니다.
     pub fn open_mmproj(&self) -> Result<Option<Arc<WeightFile>>> {
         self.mmproj.as_deref().map(|path| Ok(Arc::new(WeightFile::open(path)?))).transpose()
+    }
+
+    /// Ternary Bonsai 사이드카 파일을 엽니다. 없으면 `Ok(None)`.
+    pub fn open_sidecar(&self) -> Result<Option<Arc<super::bonsai::BonsaiSidecar>>> {
+        self.sidecar
+            .as_deref()
+            .map(super::bonsai::BonsaiSidecar::open)
+            .transpose()
+            .map(|o| o.map(Arc::new))
     }
 }
 
@@ -68,15 +79,21 @@ fn load_record(model_dir: &Path, pyramid: bool) -> Result<ActiveModel> {
         .map(str::to_string)
         .unwrap_or_else(|| model_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
     let mut mmproj_file = record["mmproj"].as_str().map(str::to_string);
+    let mut sidecar_file: Option<String> = None;
     let p = &record["pyramid"];
-    // 지금 레시피(원본 BF16 에서 한 번 양자화)로 만든 파일만 엽니다. 옛 레시피 파일은 앱이 다시 만들 때까지 q8 를 씁니다.
-    let fresh = p["recipe"].as_u64() == Some(super::pyramid::RECIPE as u64);
-    if let Some(pf) = p["file"].as_str().filter(|f| pyramid && fresh && model_dir.join(f).exists()) {
+    // 레시피 4 (기존 피라미드) · 5 (Ternary Bonsai + 사이드카) 파일을 엽니다.
+    let recipe_ok = matches!(p["recipe"].as_u64(), Some(4 | 5)) && (p["recipe"].as_u64() == Some(super::pyramid::RECIPE as u64) || p["recipe"].as_u64() == Some(4));
+    let sidecar_ok = match p["sidecar"].as_str() {
+        Some(sc) => model_dir.join(sc).exists(),
+        None => true,
+    };
+    if let Some(pf) = p["file"].as_str().filter(|f| pyramid && recipe_ok && sidecar_ok && model_dir.join(f).exists()) {
         // 비전 파일은 피라미드 쪽이 있으면 그것, 없으면(비전을 그대로 둔 배분) 원래 것
         let vision = p["mmproj"].as_str().map(str::to_string).filter(|m| model_dir.join(m).exists());
         if p["mmproj"].is_null() || vision.is_some() {
             file = pf.to_string();
             mmproj_file = vision.or(mmproj_file);
+            sidecar_file = p["sidecar"].as_str().map(str::to_string);
             quant = format!("pyramid:{}", p["plan"].as_str().unwrap_or("?"));
         }
     }
@@ -85,6 +102,7 @@ fn load_record(model_dir: &Path, pyramid: bool) -> Result<ActiveModel> {
 
     let path = model_dir.join(file);
     let mmproj = mmproj_file.map(|f| model_dir.join(f)).filter(|p| p.exists());
+    let sidecar = sidecar_file.map(|f| model_dir.join(f)).filter(|p| p.exists());
     let mut reader = BufReader::new(
         File::open(&path).with_context(|| format!("GGUF 를 열 수 없습니다: {}", path.display()))?,
     );
@@ -101,6 +119,7 @@ fn load_record(model_dir: &Path, pyramid: bool) -> Result<ActiveModel> {
         quant: quant.to_string(),
         path,
         mmproj,
+        sidecar,
         architecture,
         block_count,
         embedding_length,

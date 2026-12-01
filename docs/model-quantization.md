@@ -113,3 +113,9 @@ target\debug\zorogravity-gguf.exe head %LOCALAPPDATA%\zorogravity\models\zoro\je
 - `siglip2/siglip2-q8.gguf`, `mmproj-siglip2-bf16.gguf`, `precision-q8.json`, `active.json`, `crop_probe.bin` (시각 앵커, [document-crop.md](document-crop.md))
 
 `jev_head` 의 구조와 반영 내용은 [jev-head.md](jev-head.md) 에 있습니다.
+
+---
+
+## 피라미드(`recipe: 4/5`) 및 Ternary Bonsai (`Q2_0_G128` + `BF16` 사이드카)
+
+원본 `bf16/`에서 단일 패스로 생성하는 혼합 정밀도 피라미드(`zoro-safe` · `vision-q8+head`)와 `zoro-cpu-kernels::bonsai` 기반 1.58-bit 대칭 삼진 + 블록-128 부호 하다마드 + `BF16` 구제·경계 하이웨이 3단계 합성 증류(`scripts/distill_bonsai.py`, `samples/govgraph/core/examples/bonsai_calib.rs`) 결과 및 커널/ROCm/Vulkan 실측은 [verification.md](verification.md) 를 참고하세요.

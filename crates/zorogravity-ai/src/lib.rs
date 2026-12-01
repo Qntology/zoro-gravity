@@ -11,11 +11,11 @@ pub use zoro_runtime;
 pub use zoro_cpu_kernels as cpu_kernels;
 
 pub use zoro_runtime::{
-    accel, attention, env, fused_attention, gguf_model, head, kquant, kv_turbo, original, prepare, pyramid, residency,
+    accel, attention, bonsai, env, fused_attention, gguf_model, head, kquant, kv_turbo, original, prepare, pyramid, residency,
     speculative, tokenizer, trace, trim, verify, vision_prune, weights,
 };
 
-pub use zoro_model::{jev_head, pointer, writer, zoro};
+pub use zoro_model::{av_bridge, fisher_stem, jev_head, pointer, writer, zoro};
 
 pub use gravity_ocr::{gocr, ocr, resolve_ocr_dir, siglip2};
 

@@ -81,7 +81,10 @@ where
             bail!("GravityOCR / GravityOCR-KO 모델 폴더가 아닙니다: {} ({})", model_dir.display(), active.architecture);
         }
         let file = Arc::new(WeightFile::open(&active.path)?);
-        let engine = Self::from_file(file, residency, encoder, decoder)?;
+        let mut engine = Self::from_file(file, residency, encoder, decoder)?;
+        if let Some(sc) = active.open_sidecar()? {
+            engine = engine.with_sidecar(sc);
+        }
         Ok(match active.open_mmproj()? {
             Some(mmproj) => engine.with_mmproj(mmproj),
             None => engine,
@@ -109,6 +112,12 @@ where
     /// 비전 타워를 따로 둔 파일을 붙입니다.
     pub fn with_mmproj(mut self, mmproj: Arc<WeightFile>) -> Self {
         self.spec = self.spec.with_mmproj(mmproj);
+        self
+    }
+
+    /// Ternary Bonsai 사이드카 파일을 붙입니다 (`*-sidecar-bf16.safetensors`).
+    pub fn with_sidecar(mut self, sidecar: Arc<zoro_runtime::bonsai::BonsaiSidecar>) -> Self {
+        self.spec = self.spec.with_sidecar(sidecar);
         self
     }
 

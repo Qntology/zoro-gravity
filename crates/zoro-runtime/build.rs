@@ -91,43 +91,25 @@ fn archs(root: Option<&Path>) -> Vec<String> {
     DEFAULT_ARCHS.iter().map(|s| s.to_string()).collect()
 }
 
-fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=kernels/attend.hip");
-    for var in ["HIPCC", "ROCM_PATH", "HIP_PATH", "HIP_ARCH", "CANDLE_ROCM_ARCHS", "CANDLE_ROCM_SKIP_KERNEL_BUILD"] {
-        println!("cargo:rerun-if-env-changed={var}");
-    }
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("attend.co");
-    // 포크와 같은 약속: `CANDLE_ROCM_SKIP_KERNEL_BUILD=1` (hipcc 없는 CI 의 타입 검사)이면 빈 이미지를 둡니다.
-    let skip = std::env::var("CANDLE_ROCM_SKIP_KERNEL_BUILD").is_ok_and(|v| v == "1");
-    if std::env::var_os("CARGO_FEATURE_ROCM").is_none() || skip {
-        std::fs::write(&out, b"").unwrap();
-        println!("cargo:rustc-env=ZOROGRAVITY_HIP_ARCHS=none");
-        return;
-    }
-    let root = rocm_root();
-    let Some(cc) = hipcc(root.as_deref()) else {
-        panic!("hipcc 를 찾을 수 없습니다: HIPCC, ROCM_PATH 또는 HIP_PATH 를 정하세요 (rocm 기능은 kernels/attend.hip 을 컴파일함)");
-    };
-    let archs = archs(root.as_deref());
+fn compile_hip(cc: &Path, archs: &[String], src: &str, out: &Path) -> Result<(), String> {
     let run_hipcc = |vc_override: Option<&Path>| -> Result<(), String> {
-        let mut cmd = Command::new(&cc);
+        let mut cmd = Command::new(cc);
         if let Some(vc) = vc_override {
             let mut s = vc.as_os_str().to_os_string();
             s.push("\\");
             cmd.env("VCToolsInstallDir", s);
         }
         cmd.arg("--genco");
-        for a in &archs {
+        for a in archs {
             cmd.arg(format!("--offload-arch={a}"));
         }
-        cmd.args(["-O3", "-std=c++17", "-o"]).arg(&out).arg("kernels/attend.hip");
+        cmd.args(["-O3", "-std=c++17", "-o"]).arg(out).arg(src);
         let res = cmd.output().map_err(|e| format!("{cc:?} 를 실행할 수 없습니다: {e}"))?;
         if res.status.success() {
             Ok(())
         } else {
             Err(format!(
-                "{cc:?} 실패:\n{}\n{}",
+                "{cc:?} 실패 ({src}):\n{}\n{}",
                 String::from_utf8_lossy(&res.stdout),
                 String::from_utf8_lossy(&res.stderr)
             ))
@@ -168,8 +150,36 @@ fn main() {
             }
         }
     }
-    if let Err(e) = res {
-        panic!("{e}");
+    res
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=kernels/attend.hip");
+    println!("cargo:rerun-if-changed=kernels/bonsai.hip");
+    for var in ["HIPCC", "ROCM_PATH", "HIP_PATH", "HIP_ARCH", "CANDLE_ROCM_ARCHS", "CANDLE_ROCM_SKIP_KERNEL_BUILD"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let attend_out = out_dir.join("attend.co");
+    let bonsai_out = out_dir.join("bonsai.co");
+    // 포크와 같은 약속: `CANDLE_ROCM_SKIP_KERNEL_BUILD=1` (hipcc 없는 CI 의 타입 검사)이면 빈 이미지를 둡니다.
+    let skip = std::env::var("CANDLE_ROCM_SKIP_KERNEL_BUILD").is_ok_and(|v| v == "1");
+    if std::env::var_os("CARGO_FEATURE_ROCM").is_none() || skip {
+        std::fs::write(&attend_out, b"").unwrap();
+        std::fs::write(&bonsai_out, b"").unwrap();
+        println!("cargo:rustc-env=ZOROGRAVITY_HIP_ARCHS=none");
+        return;
+    }
+    let root = rocm_root();
+    let Some(cc) = hipcc(root.as_deref()) else {
+        panic!("hipcc 를 찾을 수 없습니다: HIPCC, ROCM_PATH 또는 HIP_PATH 를 정하세요 (rocm 기능은 kernels/*.hip 을 컴파일함)");
+    };
+    let archs = archs(root.as_deref());
+    for (src, out) in [("kernels/attend.hip", attend_out), ("kernels/bonsai.hip", bonsai_out)] {
+        if let Err(e) = compile_hip(&cc, &archs, src, &out) {
+            panic!("{e}");
+        }
     }
     println!("cargo:rustc-env=ZOROGRAVITY_HIP_ARCHS={}", archs.join(","));
 }
