@@ -28,14 +28,29 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use candle_core::{DType, Device};
+use candle_core::{DType, Device, D};
 
 use self::config::Siglip2Config;
 use self::image::PatchInput;
 use self::text::TextTokenizer;
 use zoro_runtime::gguf_model::load_active;
-use zoro_runtime::residency::{Group, ModelId, ModelSpec, Phase, Residency, SharedResidency};
+use zoro_runtime::residency::{Group, ModelId, ModelSpec, Phase, Prepare, Residency, SharedResidency};
 use zoro_runtime::weights::WeightFile;
+
+/// 1차원 정규화·편향 가중치를 적재 시 1회 F32 로 변환해 층마다 캐스팅 비용을 없앱니다.
+const PREPARE: Prepare = Prepare {
+    touches: |name| {
+        (name.starts_with("vision_model.") || name.starts_with("text_model."))
+            && (name.ends_with(".bias") || name.ends_with("_bias") || name.contains("norm") && name.ends_with(".weight"))
+    },
+    apply: |_, t| {
+        if t.rank() == 1 && t.dtype() != DType::F32 {
+            t.to_dtype(DType::F32)
+        } else {
+            Ok(t)
+        }
+    },
+};
 
 /// 텍스트 타워에 한 번에 넣는 문구 수
 const TEXT_BATCH: usize = 16;
@@ -103,7 +118,7 @@ impl Siglip2 {
         let mmproj = active.open_mmproj()?;
         let cfg = Arc::new(Siglip2Config::from_files(&file, mmproj.as_deref().unwrap_or(&file))?);
         let tokenizer = TextTokenizer::from_file(&model_dir.join("tokenizer.json"), cfg.max_len)?;
-        let spec = ModelSpec::new(ModelId::Siglip2, file);
+        let spec = ModelSpec::new(ModelId::Siglip2, file).with_prepare(PREPARE);
         let spec = match mmproj {
             Some(mmproj) => spec.with_mmproj(mmproj),
             None => spec,
@@ -146,16 +161,25 @@ impl Siglip2 {
             for chunk in members.chunks(PAGE_BATCH) {
                 let images: Vec<&PatchInput> = chunk.iter().map(|&i| &inputs[i]).collect();
                 let y = vision::encode(&self.cfg, &handles[0], &images, res.device())?;
-                let patches = y.patches.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-                let pooled = y.pooled.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                let norm_gpu = |t: &candle_core::Tensor| -> Result<candle_core::Tensor> {
+                    let f = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32)? };
+                    let n = f.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?.clamp(1e-8f32, f32::MAX)?;
+                    Ok(f.broadcast_div(&n)?)
+                };
+                let patches = norm_gpu(&y.patches)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                let pooled = norm_gpu(&y.pooled)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
                 for (j, &i) in chunk.iter().enumerate() {
                     let input = &inputs[i];
                     let n = input.rows * input.cols * d;
-                    let mut p = patches[j * n..(j + 1) * n].to_vec();
-                    p.chunks_mut(d).for_each(normalize);
-                    let mut q = pooled[j * d..(j + 1) * d].to_vec();
-                    normalize(&mut q);
-                    out[i] = Some(PatchGrid { rows: input.rows, cols: input.cols, dim: d, patches: p, pooled: q, width: input.width, height: input.height });
+                    out[i] = Some(PatchGrid {
+                        rows: input.rows,
+                        cols: input.cols,
+                        dim: d,
+                        patches: patches[j * n..(j + 1) * n].to_vec(),
+                        pooled: pooled[j * d..(j + 1) * d].to_vec(),
+                        width: input.width,
+                        height: input.height,
+                    });
                 }
             }
         }

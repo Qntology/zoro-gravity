@@ -164,7 +164,6 @@ fn map_head_all(s: &Stack<'_>, hidden: &Tensor) -> Result<VisionOutput> {
 /// 격자가 같은 이미지들을 한 번에 읽습니다.
 pub fn encode(cfg: &Siglip2Config, w: &Loaded, imgs: &[&PatchInput], device: &Device) -> Result<VisionOutput> {
     let s = stack(cfg, w);
-    let x = s.encoder(embed(cfg, w, imgs, device)?)?;
-    let hidden = s.norm("post_layernorm", &x)?;
+    let hidden = s.encoder_post_norm(embed(cfg, w, imgs, device)?, "post_layernorm")?;
     map_head_all(&s, &hidden)
 }

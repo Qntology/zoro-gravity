@@ -591,7 +591,7 @@ impl BonsaiSidecar {
             device,
         )?;
 
-        let rescue_dt = accel::dense_dtype(device);
+        let rescue_dt = DType::F32;
         let load_rescue = |suffix: &str| -> Result<Option<RescueLinear>> {
             let raw_key = format!("{base}.bonsai.{suffix}");
             if let Some(e) = self.entries.get(&raw_key) {
@@ -602,7 +602,9 @@ impl BonsaiSidecar {
             if self.entries.contains_key(&format!("{raw_key}.weight_packed")) {
                 return Ok(Some(match self.load_nvfp_raw_prefix(&raw_key, device)? {
                     HighwayWeight::Nvfp(nw) => RescueLinear::Nvfp(nw),
-                    HighwayWeight::Dense(t) => RescueLinear::Dense(t),
+                    HighwayWeight::Dense(t) => RescueLinear::Dense(
+                        if t.dtype() == DType::F32 { t } else { t.to_dtype(DType::F32)? },
+                    ),
                 }));
             }
             Ok(None)
@@ -616,11 +618,16 @@ impl BonsaiSidecar {
     pub fn load_highway_weight(&self, name: &str, device: &Device) -> Result<HighwayWeight> {
         if let Some(e) = self.entries.get(name) {
             return Ok(HighwayWeight::Dense(
-                self.load_tensor_entry(e, accel::dense_dtype(device), device)?,
+                self.load_tensor_entry(e, DType::F32, device)?,
             ));
         }
         if self.entries.contains_key(&format!("{name}.weight_packed")) {
-            return self.load_nvfp_raw_prefix(name, device);
+            return Ok(match self.load_nvfp_raw_prefix(name, device)? {
+                HighwayWeight::Nvfp(nw) => HighwayWeight::Nvfp(nw),
+                HighwayWeight::Dense(t) => HighwayWeight::Dense(
+                    if t.dtype() == DType::F32 { t } else { t.to_dtype(DType::F32)? },
+                ),
+            });
         }
         bail!("{name}: sidecar 에 highway 텐서가 없습니다")
     }
@@ -628,13 +635,13 @@ impl BonsaiSidecar {
     pub fn load_highway(&self, name: &str, device: &Device) -> Result<Tensor> {
         match self.load_highway_weight(name, device)? {
             HighwayWeight::Dense(t) => Ok(t),
-            HighwayWeight::Nvfp(nw) => Ok(nw.dequantize_to(accel::dense_dtype(device))?),
+            HighwayWeight::Nvfp(nw) => Ok(nw.dequantize_to(DType::F32)?),
         }
     }
 }
 
 /// Runtime weight combining `Q2_0_G128` signed-Hadamard ternary blocks (`candle_core::quantized::BonsaiQ2Weight`)
-/// with optional pre-rotation `BF16` or `NVFP8` low-rank rescue.
+/// with optional pre-rotation `F32` (loaded from `BF16` or `NVFP8`) low-rank rescue.
 pub struct BonsaiWeight {
     q2: BonsaiQ2Weight,
     rescue_a: Option<RescueLinear>,
@@ -655,10 +662,9 @@ impl BonsaiWeight {
         rescue_b: Option<Tensor>,
         device: &Device,
     ) -> Result<Self> {
-        let dt = accel::dense_dtype(device);
         let cast = |t: Option<Tensor>| -> Result<Option<RescueLinear>> {
             t.map(|x| {
-                let x = if x.dtype() == dt { x } else { x.to_dtype(dt)? };
+                let x = if x.dtype() == DType::F32 { x } else { x.to_dtype(DType::F32)? };
                 Ok(RescueLinear::Dense(x))
             })
             .transpose()
@@ -688,6 +694,18 @@ impl BonsaiWeight {
             return Ok((y + r_out)?);
         }
         Ok(y)
+    }
+
+    /// Computes fused dual-projection SwiGLU `silu(gate(x)) * up(x)`.
+    /// When neither weight uses a low-rank rescue adapter and `M <= 8` on GPU, runs single-FWHT
+    /// single-pass `BonsaiQ2Weight::forward_pair_silu`.
+    pub fn forward_pair_silu(gate: &Self, up: &Self, x: &Tensor) -> Result<Tensor> {
+        if gate.rescue_a.is_none() && up.rescue_a.is_none() {
+            return Ok(BonsaiQ2Weight::forward_pair_silu(&gate.q2, &up.q2, x)?);
+        }
+        let g = gate.forward(x)?;
+        let u = up.forward(x)?;
+        crate::attention::silu_mul(&g, &u)
     }
 }
 

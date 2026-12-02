@@ -75,42 +75,54 @@
 
 ---
 
-## 4. `candle-rocm-vulkan` 통합 · CUDA 2-패스 `layer_norm` · NVIDIA `nvfp8`/`nvfp4` (RTX 3050 Laptop `sm_86`, CUDA 13.3)
+## 4. `candle-rocm-vulkan` 정밀도·속도 전면 개선 및 `vis_ops` / `BlockHessian` GPTQ 검증 (RTX 3050 Laptop `sm_86`, CUDA 13.3)
 
-`Qntology/candle-rocm-vulkan` PR #22(`importance` · `nvfp` · `bonsai` 커널 통합) 및 PR #23(`CANDLE_REV = f4958dfc2714b3a9d25cb503c868e115bd747aad`) 반영 기준:
-- **CUDA `layer_norm` 2-패스 중심 분산 수정 (`layernorm_2p`)**: `+1000.0` DC 오프셋 스트레스에서 소거 오차를 제거해 RTX 3050 자가진단 상대오차 **`5.2e-8 <= 1e-3` (PASS)** 확인(기존 CPU 폴백 해제).
-- **CUDA `M > 8` 프리필 Tensor Core GEMM 가속 (`W8A16` / `W4A16`)**: `NVFP8`, `NVFP4`, `BonsaiQ2` 는 `M = 1..8` 디코드 시 전용 CUDA 역양자화-내적 커널, `M > 8` 프리필 시 **`BF16` (`sm_80+`, `CUDA_R_16BF`) / `F16` (`sm_75`) Tensor Core cuBLAS (`CUBLAS_COMPUTE_32F`)** 로 실행됩니다 (네이티브 `W8A8`/`W4A4` Tensor Core MMA 미사용).
-- **기본 로더 (`load_active_on`)**: 무손실 `pyramid` 기본값 유지, `ZOROGRAVITY_NV_TIER=nvfp8|nvfp4` 명시적 옵트인(`ada`/`hopper` → `nvfp8`, `blackwell` → `nvfp4`), CogViT 비전 타워 `Q8_0` 보호.
+`Qntology/candle-rocm-vulkan` PR #24 (`ff624b40`) 및 핫픽스 PR #25 (**`CANDLE_REV = 15275278fb45b73f38e32f9ea6c300cc45d64295`**) 반영:
+- **양자화 커널·사이드카 최적화**: `__constant__` LUT 워프 직렬화를 제거한 분기 없는 ALU E4M3/E2M1 디코더, `NVFP`/`BonsaiQ2` 워프 셔플 `FWHT128`, 병합 역양자화(`float4`/`uint2`), 워크스페이스(`w8a16_dq_tile`·`bonsai_x_rot`) 재사용, `M <= 8` 융합 SwiGLU (`nvfp_gate_up_silu_mv` · `BonsaiQ2Weight::forward_pair_silu` · `Q8_0`/`Q4_0`/`Q4K`/`Q5K`/`Q6K`), `TILE16_MAX_ROWS = 16`(`8 < M <= 16` 정밀 F32 `tile16`, `M > 16` **`BF16` Tensor Core cuBLAS GEMM**), `BonsaiWeight` 구제·하이웨이 `DType::F32` 사전 캐싱.
+- **비전 인코더 융합 (`vis_ops` + GPU `SiglitHead`)**: `CogViT` + GPU-native `GLM-SigLiT`(`project_grids_gpu`, Chan-Welford `fused_res_layernorm_ls`, 9-tap 패딩 깊이별 3×3 합성곱, GPU L2 정규화), `SigLIP2/SigViT`(27층 + `post_layernorm` + GPU L2), `Zoro 24L ViT`(`vis_ops` + RoPE/위치임베딩 캐시)를 자가검증(`vis_ops_trusted`, 상대오차 `1.6e-5 <= 1e-3`) 통과 경로로 가속.
+- **Out-of-Sample `imatrix` + `BlockHessian` Cholesky GPTQ (`B <= 256`)**: `GravityOCR-KO`/`GravityOCR` 는 검증 셋(`out/forms_test` 218 크롭)과 완전 분리된 `out/forms`, `out/ind_v3_train`, `out/biz_med_legal_train`, `out/diverse_train` 64 크롭으로, `Zoro-1`/`Zoro` 는 `VERIFY_TEXTS` 와 분리된 `CALIB_EXTRA_TEXTS` + `docs/` 32 시퀀스로 `imatrix`·`BlockHessian` 을 수집해 재빌드·검증 후 **엄격 개선 게이트(Strict Improvement Gate)** 통과 모델만 Hugging Face에 반영.
 
-### 4.1 `qmatmul_check` (`sm_86`, `layer_norm 5.2e-8 <= 1e-3` PASS)
+### 4.1 비전 인코더 `vis_ops` Before vs After (`sm_86`)
 
-| 저장소 / 대상 행렬 | 커널 (`M=1` / `M=64`) | CUDA ↔ CPU 상대오차 | CUDA 지연 |
-| --- | --- | ---: | ---: |
-| `GravityOCR-KO` (`blk.*.ffn_gate_up` `[9216x1536]`) | `Q8_0` / `NVFP8` / `NVFP4` / `BonsaiQ2` (`blk.1`) | 모두 `<= 1e-2` PASS | `Q8_0` `0.092 / 0.237 ms` · `NVFP8` `0.133 / 0.537 ms` · `NVFP4` `0.126 / 0.506 ms` · `BonsaiQ2` `0.172 / 2.961 ms` |
-| `GravityOCR` (`blk.*.ffn_gate_up` `[9216x1536]`) | `Q8_0` / `NVFP8` / `NVFP4` / `BonsaiQ2` (`blk.1`) | `1.6e-7..2.4e-3 <= 1e-2` | `Q8_0` `0.092 / 0.238 ms` · `NVFP8` `0.105 / 0.540 ms` · `NVFP4` `0.126 / 0.498 ms` · `BonsaiQ2` `0.173 / 2.950 ms` |
-| `zoro-1` (`blk.0.ffn_down` `[2560x9216]`, `blk.10.ffn_gate` `[9216x2560]`) | `Q8_0` / `NVFP8` / `NVFP4` / `BonsaiQ2` | `1.9e-7..2.4e-3 <= 1e-2` | `Q8_0` `0.145 / 0.289 ms` · `NVFP8` `0.172 / 0.851 ms` · `NVFP4` `0.201 / 1.111 ms` · `BonsaiQ2` `0.273 / 5.068 ms` |
-| `zoro` (`blk.0.ffn_down` `[2560x9216]`, `blk.10.ffn_gate` `[9216x2560]`) | `Q8_0` / `NVFP8` / `NVFP4` / `BonsaiQ2` | `2.0e-7..2.4e-3 <= 1e-2` | `Q8_0` `0.146 / 0.292 ms` · `NVFP8` `0.172 / 2.000 ms` · `NVFP4` `0.201 / 14.021 ms` · `BonsaiQ2` `1.578 / 15.243 ms` |
+| 인코더 / 워크로드 | Before (`ZOROGRAVITY_VIS_OPS=0`) | **After (`ZOROGRAVITY_VIS_OPS=1`)** | 배속 | 출력 패리티 (`ref` 대조) |
+| --- | ---: | ---: | ---: | --- |
+| `SigLIP2 / SigViT` (`16 imgs`, `out/diverse_eval`) | `1494.35 ms` (`93.40 ms/img`) | **`1398.53 ms` (`87.41 ms/img`)** | **`1.07x`** | `max_abs_diff = 5.48e-6` · **`cos = 1.0000000`** |
+| `CogViT + GPU GLM-SigLiT` (`GravityOCR-KO`, `16 crops`) | `3567.05 ms` (`222.94 ms/crop`) | **`3503.91 ms` (`218.99 ms/crop`)** | **`1.02x`** | `SigLiT GPU↔CPU 3.24e-6` · `vis_ops max_diff = 9.98e-7` · **`cos = 1.0000000`** |
+| `CogViT + GPU GLM-SigLiT` (`GravityOCR`, `16 crops`) | `3640.77 ms` (`227.55 ms/crop`) | **`3540.46 ms` (`221.28 ms/crop`)** | **`1.03x`** | `SigLiT GPU↔CPU 3.92e-6` · `vis_ops max_diff = 6.00e-7` · **`cos = 1.0000000`** |
+| `Zoro 24L ViT` (`zoro-1`, `256 patches`) | `36.22 ms/img` | **`15.72 ms/img`** | **`2.30x`** | `max_abs_diff = 1.57e-5` · **`cos = 1.0000000`** |
 
-### 4.2 모델별 종단간 CUDA 검증 요약 (4개 HuggingFace 저장소)
+### 4.2 `qmatmul_check` 커널 Before vs After (`sm_86`, CUDA 자가진단 전 항목 PASS)
 
-- **`Qntology/GravityOCR-KO-gguf`** (`trillionlabs/GravityOCR-KO@bc0e10545a` `4142dde2` 통일, `siglit_head.safetensors` V4.0 `70a5468b`, `q8` `ref_nll=0.04642`, 218크롭 TF + 64크롭 Greedy):
-  - `pyramid` (`582.20 MiB`): `ΔNLL +0.00037`, TF `99.78%`, Greedy `63/64`, `SigLiT min=0.99726 / patch=0.99905`
-  - `nvfp8` (`561.52 MiB`): `ΔNLL +0.00275`, TF `99.23%`, Greedy `61/64`
-  - `nvfp4` (`437.49 MiB`, `ffn_gate_up|ffn_down`): `ΔNLL +0.00935`, TF `98.84%`, Greedy `60/64`
-  - `bonsai` (`377.51 MiB`): `ΔNLL +0.22765`, Greedy `43/64`
-- **`Qntology/GravityOCR-gguf`** (`trillionlabs/GravityOCR`, `q8` `ref_nll=0.09853`, 218크롭 다국어 TF + 64크롭 Greedy, CogViT 비전 `Q8_0` 보호):
-  - `pyramid` (`589.77 MiB`): `ΔNLL +0.00065`, TF `99.45%`, Greedy `59/64`, `SigLiT min=0.99377 / patch=0.99865`
-  - `nvfp8` (`561.52 MiB`): `ΔNLL +0.00341`, TF `98.90%`, Greedy `56/64`
-  - `nvfp4` (`437.49 MiB`): `ΔNLL +0.01199`, TF `97.79%`, Greedy `52/64`
-  - `bonsai` (`377.51 MiB`): `ΔNLL +0.42798`, TF `86.75%`, Greedy `36/64`
-- **`Qntology/zoro-1-gguf`** (`trillionlabs/Zoro-1@766c5522cf` 통일, `q8` `ref_nll=3.27592`, 421토큰 TF + `jev_head` 6건, 4 GB VRAM 상 Greedy `vram_budget_skip`):
-  - `pyramid`: `NLL 3.27638` (`ΔNLL +0.00046`), Q8 top-1 `416/421 (98.81%)`, `jev 6/6 (max_dp 0.01079)`
-  - `nvfp8`: `NLL 3.29087` (`ΔNLL +0.01496`), Q8 top-1 `405/421 (96.20%)`, `jev 6/6 (max_dp 0.04779)`
-  - `nvfp4`: `NLL 3.31214` (`ΔNLL +0.03622`), Q8 top-1 `389/421 (92.40%)`, `jev 6/6 (max_dp 0.12907)`
-  - `bonsai`: `NLL 3.47606` (`ΔNLL +0.20014`), Q8 top-1 `313/421 (74.35%)`, `jev 4/6 (max_dp 0.18659)`
-- **`Qntology/zoro-gguf`** (`trillionlabs/Zoro`, `q8` `ref_nll=3.00645`, 421토큰 TF, 4 GB VRAM 상 Greedy `vram_budget_skip`):
-  - `pyramid`: `NLL 3.00518` (`ΔNLL -0.00128`), Q8 top-1 `419/421 (99.52%)`
-  - `nvfp8`: `NLL 3.00346` (`ΔNLL -0.00300`), Q8 top-1 `409/421 (97.15%)`
-  - `nvfp4`: `NLL 3.00322` (`ΔNLL -0.00324`), Q8 top-1 `406/421 (96.44%)`
-  - `bonsai`: `NLL 3.18037` (`ΔNLL +0.17392`), Q8 top-1 `323/421 (76.72%)`
+| 저장소 / 대상 행렬 | 커널 | Before (`M=1` / `M=64`) | **After (`M=1` / `M=64`)** | 개선 배속 (`M=1` / `M=64`) | CUDA ↔ CPU 상대오차 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `GravityOCR-KO` `[9216x1536]` | `Q8_0` (`blk.0`) | `0.092 / 0.237 ms` | **`0.091 / 0.241 ms`** | `1.01x` / `0.98x` | `1.6e-7 / 2.2e-4` |
+| `GravityOCR-KO` `[9216x1536]` | `NVFP8` (`blk.0`) | `0.133 / 0.537 ms` | **`0.104 / 0.531 ms`** | **`1.28x`** / `1.01x` | `1.9e-7 / 2.3e-3` |
+| `GravityOCR-KO` `[9216x1536]` | `NVFP4` (`blk.1`) | `0.126 / 0.506 ms` | **`0.105`** / `0.768 ms` | **`1.20x`** / `0.66x` | `1.6e-7 / 2.4e-3` |
+| `GravityOCR-KO` `[9216x1536]` | `BonsaiQ2` (`blk.1`) | `0.172 / 2.961 ms` | **`0.157 / 0.661 ms`** | **`1.10x / 4.48x`** | `1.8e-7 / 2.3e-3` |
+| `GravityOCR` `[9216x1536]` | `Q8_0` / `NVFP8` / `NVFP4` / `BonsaiQ2` (`blk.1`) | `0.092/0.238` · `0.105/0.540` · `0.126/0.498` · `0.173/2.950` | **`0.091/0.236` · `0.104/0.549` · `0.106/7.901` · `0.158/0.669`** | **`BonsaiQ2 M=64 4.41x`** (`NVFP4 M=1 1.19x`) | `1.6e-7..2.4e-3` |
+| `zoro-1` `[2560x9216]` / `[9216x2560]` | `Q8_0` / `NVFP8` / `NVFP4` / `BonsaiQ2` | `0.145/0.289` · `0.172/0.851` · `0.201/14.024` · `0.273/5.068` | **`0.145/0.282` · `0.166/0.849` · `0.165/14.161` · `0.246/12.796`** | `NVFP4 M=1 1.22x` · `BonsaiQ2 M=1 1.11x` | `1.7e-7..2.4e-3` |
+| `zoro` `[2560x9216]` / `[9216x2560]` | `Q8_0` / `NVFP8` / `NVFP4` / `BonsaiQ2` (`blk.10.ffn_gate`) | `0.146/0.292` · `0.172/2.000` · `0.201/14.021` · `1.578/15.243` | **`0.144/0.287` · `0.166/0.849` · `0.164/13.977` · `0.245/1.244`** | **`NVFP8 M=64 2.36x` · `BonsaiQ2 6.44x / 12.25x`** | `1.7e-7..2.4e-3` |
+
+### 4.3 4개 HuggingFace 저장소 E2E Before vs After 검증 및 배포 결과
+
+- **`Qntology/GravityOCR-KO-gguf`** (`trillionlabs/GravityOCR-KO@bc0e10545a`, 218 크롭 `out/forms_test` TF + 64 Greedy, `q8` `ref_nll=0.02064`):
+  - `pyramid` (`imatrix` 재빌드 · **업로드**): `ΔNLL +0.00001 →` **`-0.00035`**, TF `99.94% →` **`100.00%`**, Greedy **`64/64`**, `SigLiT cos 0.99901 → 0.99963` (`71.00s`)
+  - `nvfp8` (`BlockHessian` GPTQ + `Q8_0` 비전 · **업로드**): `ΔNLL +0.00151 →` **`-0.00076`**, TF `99.60% →` **`99.94%`**, Greedy `61/64 →` **`63/64`**, `SigLiT patch 0.99464 → 0.99920` (`66.01s`)
+  - `nvfp4` (`BlockHessian` GPTQ + `Q8_0` 비전 · **업로드**): `ΔNLL +0.00363 →` **`+0.00203`** (`-44%`), TF `99.54% →` **`99.60%`**, Greedy `60/64 →` **`63/64`** (`65.80s`)
+  - `bonsai` (`bonsai-text+head`, F32 런타임): `ΔNLL +0.16340`, TF `94.69%`, Greedy `34/64` (`69.01s`, 기존 파일 유지)
+- **`Qntology/GravityOCR-gguf`** (`trillionlabs/GravityOCR`, 218 크롭 `out/forms_test` TF + 64 Greedy, `q8` `ref_nll=0.06708`):
+  - `pyramid` (`imatrix` 재빌드 · **업로드**): `ΔNLL +0.00106 →` **`+0.00066`** (`-37.7%`), TF `99.48% →` **`99.60%`**, Greedy `62/64` (`70.21s`)
+  - `nvfp8` (`BlockHessian` GPTQ · **업로드**): `ΔNLL +0.00326 →` **`+0.00222`** (`-31.9%`), TF `98.90% →` **`99.25%`**, Greedy `60/64 →` **`64/64`** (`66.08s`)
+  - `nvfp4`: GPTQ 후보(`+0.00658`, `58/64`)가 기존(`+0.00585`, `60/64`)을 엄격히 넘지 못해 **기존 HF 파일 유지**
+  - `bonsai` (`bonsai-text+head`, F32 런타임): `ΔNLL +0.27591`, TF `89.08%`, Greedy `28/64` (`69.08s`, 기존 파일 유지)
+- **`Qntology/zoro-1-gguf`** (`trillionlabs/Zoro-1@766c5522cf`, 421토큰 TF + `jev_head` 6건, `q8` `ref_nll=3.27592`):
+  - `pyramid`: 기존(`+0.00046`, `416/421`)이 후보(`+0.00139`, `416/421`)보다 우수해 **기존 HF 파일 유지** (`51.62s`)
+  - `nvfp8` (`BlockHessian` GPTQ · **업로드**): `ΔNLL +0.01496 →` **`+0.00542`** (`-63.8%`), Q8 top-1 `405/421 →` **`410/421 (97.39%)`**, `jev 6/6` (`max_dp 0.04779 →` **`0.03607`**)
+  - `nvfp4` (`BlockHessian` GPTQ · **업로드**): `ΔNLL +0.03622 →` **`-0.00239`**, Q8 top-1 `389/421 →` **`399/421 (94.77%)`**, `jev 6/6` (`max_dp 0.12907 →` **`0.07753`**, `53.86s`)
+  - `bonsai` (F32 런타임): `ΔNLL +0.20015`, Q8 top-1 `313/421 (74.35%)`, `jev 4/6 (max_dp 0.18659)` (`34.07s`)
+- **`Qntology/zoro-gguf`** (`trillionlabs/Zoro`, 421토큰 TF, `q8` `ref_nll=3.00645`):
+  - `pyramid` (`imatrix` 재빌드 · **업로드**): `ΔNLL -0.00128 →` **`-0.00021`** (`|ΔNLL| -83.6%`), Q8 top-1 `419/421 (99.52%)` (`34.96s`)
+  - `nvfp8` (`BlockHessian` GPTQ · **업로드**): `NLL 3.00346 →` **`3.00175`** (`ΔNLL -0.00471`), Q8 top-1 `409/421 →` **`413/421 (98.10%)`**
+  - `nvfp4` (`BlockHessian` GPTQ · **업로드**): `NLL 3.00322 →` **`2.99680`** (`ΔNLL -0.00965`), Q8 top-1 `406/421 →` **`407/421 (96.67%)`** (`39.91s`)
+  - `bonsai` (F32 런타임): `NLL 3.18038` (`ΔNLL +0.17393`), Q8 top-1 `323/421 (76.72%)` (`26.09s`)
 

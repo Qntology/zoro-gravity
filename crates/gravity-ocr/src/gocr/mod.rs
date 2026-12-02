@@ -749,41 +749,85 @@ impl GocrEngine {
     }
 
     /// CogViT 14×14 특징을 `siglit` 헤드(없으면 raw 정규화)로 `PatchGrid` 로 투영합니다.
+    /// GPU 에서는 unshuffled 특징 `[B, N, in_dim]` 을 호스트 왕복 없이 장치에서 직접 `siglit` 투영합니다.
     pub fn encode_vision_grids(
         &self,
         images: &[&::image::RgbImage],
         max_patches: usize,
         head: Option<&siglit::SiglitHead>,
     ) -> Result<Vec<crate::siglip2::PatchGrid>> {
-        let raw_grids = self.encode_raw_post_norm_grids(images, max_patches)?;
-        if let Some(h) = head {
-            let items: Vec<(&[f32], usize, usize, u32, u32)> = raw_grids
-                .iter()
-                .map(|(rows, cols, width, height, raw)| (raw.as_slice(), *rows, *cols, *width, *height))
-                .collect();
-            return h.project_grids_batch(&items);
+        if images.is_empty() {
+            return Ok(Vec::new());
         }
-        let hidden = self.config().v_hidden;
-        raw_grids
-            .into_iter()
-            .map(|(rows, cols, width, height, raw)| {
-                let mut patches = raw;
-                let mut pooled = vec![0f32; hidden];
-                let norm = |v: &mut [f32]| {
-                    let s = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                    if s > 1e-8 {
-                        let inv = 1.0 / s;
-                        v.iter_mut().for_each(|x| *x *= inv);
+        use rayon::prelude::*;
+        let cfg = self.config();
+        let prepared: Vec<PreparedImage> = images
+            .par_iter()
+            .map(|im| image::prepare_for_grid(im, cfg.v_patch, cfg.v_merge, max_patches))
+            .collect::<Result<_>>()?;
+        let mut groups: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (i, p) in prepared.iter().enumerate() {
+            groups.entry((p.grid_h, p.grid_w)).or_default().push(i);
+        }
+        let hidden = cfg.v_hidden;
+        let mut out: Vec<Option<crate::siglip2::PatchGrid>> = (0..images.len()).map(|_| None).collect();
+        let mut res = self.residency().lock().unwrap_or_else(|p| p.into_inner());
+        let handles = res.enter(self.spec(), &crate::ocr::vision_phase())?;
+        let device = res.device().clone();
+        for ((gh, gw), members) in groups {
+            for chunk in members.chunks((MAX_BATCH_PATCHES / (gh * gw)).max(1)) {
+                let batch_imgs: Vec<&PreparedImage> = chunk.iter().map(|&i| &prepared[i]).collect();
+                let post = vision::encode_post_norm_batch(cfg, &handles[0], &batch_imgs, &device)?;
+                let grid = vision::unshuffle_merge_grid(&post, chunk.len(), gh, gw, cfg.v_merge)?;
+                let dims_wh: Vec<(u32, u32)> = chunk.iter().map(|&i| images[i].dimensions()).collect();
+                if let Some(h) = head {
+                    if !device.is_cpu() {
+                        let projected = h.project_grids_gpu(&grid, gh, gw, &dims_wh)?;
+                        for (&idx, pg) in chunk.iter().zip(projected) {
+                            out[idx] = Some(pg);
+                        }
+                        continue;
                     }
-                };
-                for p in patches.chunks_mut(hidden) {
-                    norm(p);
-                    pooled.iter_mut().zip(p.iter()).for_each(|(a, b)| *a += *b);
+                    let flat = grid.to_dtype(candle_core::DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                    let each = gh * gw * hidden;
+                    let items: Vec<(&[f32], usize, usize, u32, u32)> = dims_wh
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &(w, hh))| (&flat[j * each..(j + 1) * each], gh, gw, w, hh))
+                        .collect();
+                    let projected = h.project_grids_batch(&items)?;
+                    for (&idx, pg) in chunk.iter().zip(projected) {
+                        out[idx] = Some(pg);
+                    }
+                } else {
+                    let norm_t = |t: &candle_core::Tensor| -> Result<candle_core::Tensor> {
+                        let n = t
+                            .sqr()?
+                            .sum_keepdim(candle_core::D::Minus1)?
+                            .sqrt()?
+                            .clamp(1e-8f32, f32::MAX)?;
+                        Ok(t.broadcast_div(&n)?)
+                    };
+                    let patches_u = norm_t(&grid.to_dtype(candle_core::DType::F32)?)?;
+                    let pooled_u = norm_t(&patches_u.sum(1)?)?;
+                    let p_host = patches_u.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                    let q_host = pooled_u.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                    let each = gh * gw * hidden;
+                    for (j, (&idx, &(width, height))) in chunk.iter().zip(&dims_wh).enumerate() {
+                        out[idx] = Some(crate::siglip2::PatchGrid {
+                            rows: gh,
+                            cols: gw,
+                            dim: hidden,
+                            patches: p_host[j * each..(j + 1) * each].to_vec(),
+                            pooled: q_host[j * hidden..(j + 1) * hidden].to_vec(),
+                            width,
+                            height,
+                        });
+                    }
                 }
-                norm(&mut pooled);
-                Ok(crate::siglip2::PatchGrid { rows, cols, dim: hidden, patches, pooled, width, height })
-            })
-            .collect()
+            }
+        }
+        Ok(out.into_iter().flatten().collect())
     }
 
     /// 공유 토큰 임베딩(`token_embd.weight`) + `SiglitHead` 텍스트 인코더로 문구 벡터를 뽑습니다 (GPU 비사용).

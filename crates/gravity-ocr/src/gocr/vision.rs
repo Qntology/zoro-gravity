@@ -15,6 +15,7 @@ use zoro_runtime::attention::{
     full_attention, layer_norm, residual_rms_norm_inplace, rms_norm, silu_mul, Rope, ATTN_QUERY_CHUNK,
 };
 use zoro_runtime::residency::{Loaded, Prepare};
+use zoro_runtime::verify;
 use zoro_runtime::vision_prune::{plan_1hop_halo_with_hint, scatter_groups, PruneMode};
 
 const P: &str = "model.visual";
@@ -77,29 +78,51 @@ fn norm(w: &Loaded, name: &str, x: &Tensor, eps: f32) -> Result<Tensor> {
     }
 }
 
-/// 패치의 2차원 RoPE 표 (cos, sin `[패치, head_dim/2]`). 앞 절반 주파수는 행 위치, 뒤 절반은 열 위치입니다.
-fn vision_rope(cfg: &GocrConfig, grid_h: usize, grid_w: usize, device: &Device) -> Result<Rope> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = (usize, usize, usize, usize, String);
-    static CACHE: OnceLock<Mutex<HashMap<Key, Rope>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+/// 패치의 2차원 RoPE 정보 (기존 `Rope` 표 + 융합 `vis_ops` 용 `(patch_yx [n, 2] U32, inv_freq [d/4] F32)`).
+#[derive(Clone)]
+struct VisionRope {
+    rope: Rope,
+    patch_yx: Tensor,
+    inv_freq: Tensor,
+}
+
+fn clear_rope_caches() {
+    if let Ok(mut g) = ropecache().lock() {
+        g.clear();
+    }
+}
+
+fn ropecache() -> &'static std::sync::Mutex<std::collections::HashMap<(usize, usize, usize, usize, String), VisionRope>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, usize, usize, usize, String), VisionRope>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        zoro_runtime::residency::register_settle_hook(clear_rope_caches);
+        std::sync::Mutex::new(std::collections::HashMap::new())
+    })
+}
+
+fn vision_rope_parts(cfg: &GocrConfig, grid_h: usize, grid_w: usize, device: &Device) -> Result<VisionRope> {
     let key = (grid_h, grid_w, cfg.v_merge, cfg.v_head_dim(), format!("{:?}", device.location()));
-    if let Ok(guard) = cache.lock() {
+    if let Ok(guard) = ropecache().lock() {
         if let Some(cached) = guard.get(&key) {
             return Ok(cached.clone());
         }
     }
     let half = cfg.v_head_dim() / 2; // 축 하나당 half/2 주파수
     let inv: Vec<f64> = (0..half / 2).map(|i| 10000f64.powf(-(2.0 * i as f64) / half as f64)).collect();
+    let inv_f32: Vec<f32> = inv.iter().map(|&f| f as f32).collect();
     let n = grid_h * grid_w;
     let m = cfg.v_merge;
     let (mut cos, mut sin) = (Vec::with_capacity(n * half), Vec::with_capacity(n * half));
+    let mut yx = Vec::with_capacity(n * 2);
     for mr in 0..grid_h / m {
         for mc in 0..grid_w / m {
             for i in 0..m {
                 for j in 0..m {
-                    for pos in [mr * m + i, mc * m + j] {
+                    let py = (mr * m + i) as u32;
+                    let px = (mc * m + j) as u32;
+                    yx.push(py);
+                    yx.push(px);
+                    for pos in [py as usize, px as usize] {
                         for f in &inv {
                             let a = pos as f64 * f;
                             cos.push(a.cos() as f32);
@@ -111,35 +134,88 @@ fn vision_rope(cfg: &GocrConfig, grid_h: usize, grid_w: usize, device: &Device) 
         }
     }
     let rope = Rope::from_tables(Tensor::from_vec(cos, (n, half), device)?, Tensor::from_vec(sin, (n, half), device)?)?;
-    if let Ok(mut guard) = cache.lock() {
+    let patch_yx = Tensor::from_vec(yx, (n, 2), device)?;
+    let inv_freq = Tensor::from_vec(inv_f32, half / 2, device)?;
+    let entry = VisionRope { rope, patch_yx, inv_freq };
+    if let Ok(mut guard) = ropecache().lock() {
         if guard.len() >= 32 {
             guard.clear();
         }
-        guard.insert(key, rope.clone());
+        guard.insert(key, entry.clone());
     }
-    Ok(rope)
+    Ok(entry)
+}
+
+fn dense_f32<'a>(w: &'a Loaded, name: &str) -> Result<std::borrow::Cow<'a, Tensor>> {
+    let t = w.dense(&format!("{P}.{name}"))?;
+    if t.dtype() == DType::F32 {
+        Ok(std::borrow::Cow::Borrowed(t))
+    } else {
+        Ok(std::borrow::Cow::Owned(t.to_dtype(DType::F32)?))
+    }
 }
 
 /// `h`: `[B·N, C]`. 이미지가 섞이지 않도록 `[B·H, N, D]` 로 주의를 계산합니다.
-fn attention(cfg: &GocrConfig, w: &Loaded, b: &str, h: &Tensor, rope: &Rope, batch: usize) -> Result<Tensor> {
+fn attention(cfg: &GocrConfig, w: &Loaded, b: &str, h: &Tensor, rope: &VisionRope, batch: usize) -> Result<Tensor> {
     let (total, _) = h.dims2()?;
     let n = total / batch;
     let (nh, d) = (cfg.v_heads, cfg.v_head_dim());
+    if !h.device().is_cpu() && verify::vis_ops_trusted(h.device()) {
+        let qkv_raw = linear(w, &format!("{b}.attn.qkv"), h)?;
+        let qkv_b = w.dense(&format!("{P}.{b}.attn.qkv.bias"))?;
+        let qnw = dense_f32(w, &format!("{b}.attn.q_norm.weight"))?;
+        let knw = dense_f32(w, &format!("{b}.attn.k_norm.weight"))?;
+        let yx_batch;
+        let yx_ref = if batch == 1 {
+            &rope.patch_yx
+        } else {
+            yx_batch = rope.patch_yx.repeat((batch, 1))?;
+            &yx_batch
+        };
+        let (q, k, v) = candle_core::vis_ops::fused_vis_qkv_2d_rope(
+            &qkv_raw,
+            Some(qkv_b),
+            Some(qnw.as_ref()),
+            Some(knw.as_ref()),
+            yx_ref,
+            &rope.inv_freq,
+            nh,
+            d,
+            d,
+            false,
+            false,
+            cfg.v_rms_eps,
+        )?;
+        let (q, k, v) = if batch == 1 {
+            (q, k, v)
+        } else {
+            let reorg = |t: Tensor| -> Result<Tensor> {
+                Ok(t.reshape((nh, batch, n, d))?
+                    .transpose(0, 1)?
+                    .contiguous()?
+                    .reshape((batch * nh, n, d))?)
+            };
+            (reorg(q)?, reorg(k)?, reorg(v)?)
+        };
+        let o = full_attention(&q, &k, &v, 1.0 / (d as f64).sqrt(), ATTN_QUERY_CHUNK)?;
+        let o = o.reshape((batch, nh, n, d))?.transpose(1, 2)?.contiguous()?.reshape((total, nh * d))?;
+        return linear_bias(w, &format!("{b}.attn.proj"), &o);
+    }
     let qkv = linear_bias(w, &format!("{b}.attn.qkv"), h)?
         .reshape((batch, n, 3, nh, d))?
         .permute((2, 0, 3, 1, 4))?
         .contiguous()?
         .reshape((3, batch * nh, n, d))?;
     let (q, k, v) = (qkv.narrow(0, 0, 1)?.squeeze(0)?, qkv.narrow(0, 1, 1)?.squeeze(0)?, qkv.narrow(0, 2, 1)?.squeeze(0)?);
-    let q = rope.apply(&norm(w, &format!("{b}.attn.q_norm"), &q, cfg.v_rms_eps)?)?;
-    let k = rope.apply(&norm(w, &format!("{b}.attn.k_norm"), &k, cfg.v_rms_eps)?)?;
+    let q = rope.rope.apply(&norm(w, &format!("{b}.attn.q_norm"), &q, cfg.v_rms_eps)?)?;
+    let k = rope.rope.apply(&norm(w, &format!("{b}.attn.k_norm"), &k, cfg.v_rms_eps)?)?;
     let o = full_attention(&q, &k, &v.contiguous()?, 1.0 / (d as f64).sqrt(), ATTN_QUERY_CHUNK)?;
     let o = o.reshape((batch, nh, n, d))?.transpose(1, 2)?.contiguous()?.reshape((total, nh * d))?;
     linear_bias(w, &format!("{b}.attn.proj"), &o)
 }
 
 /// 24개 비전 블록과 끝 `post_layernorm` 을 교차 층 `residual_rms_norm_inplace` 퓨전(`minion` v8)으로 통과합니다.
-fn encode_blocks(cfg: &GocrConfig, w: &Loaded, mut x: Tensor, rope: &Rope, batch: usize) -> Result<Tensor> {
+fn encode_blocks(cfg: &GocrConfig, w: &Loaded, mut x: Tensor, rope: &VisionRope, batch: usize) -> Result<Tensor> {
     if cfg.v_depth == 0 {
         return norm(w, "post_layernorm", &x, cfg.v_rms_eps);
     }
@@ -172,6 +248,11 @@ fn merger_norm(w: &Loaded, x: &Tensor) -> Result<Tensor> {
     let br = w.dense(&format!("{P}.merger.post_projection_norm.bias"))?;
     let weight = if wr.dtype() == DType::F32 { wr.clone() } else { wr.to_dtype(DType::F32)? };
     let bias = if br.dtype() == DType::F32 { br.clone() } else { br.to_dtype(DType::F32)? };
+    if !x.device().is_cpu() && verify::vis_ops_trusted(x.device()) {
+        return Ok(candle_core::vis_ops::fused_res_layernorm_ls(
+            x, None, None, Some(&weight), Some(&bias), 1e-5, DType::F32,
+        )?.1);
+    }
     layer_norm(x, &weight, &bias, 1e-5)
 }
 
@@ -190,7 +271,7 @@ pub fn encode_post_norm_batch(cfg: &GocrConfig, w: &Loaded, imgs: &[&PreparedIma
         let patches: Vec<f32> = imgs.iter().flat_map(|i| i.patches.iter().copied()).collect();
         Tensor::from_vec(patches, (n, cfg.patch_len()), device)?
     };
-    let rope = vision_rope(cfg, first.grid_h, first.grid_w, device)?;
+    let rope = vision_rope_parts(cfg, first.grid_h, first.grid_w, device)?;
     let x = linear_bias(w, "patch_embed.proj", &x)?;
     encode_blocks(cfg, w, x, &rope, batch)
 }
@@ -211,7 +292,7 @@ pub struct EncodedVision {
     pub kept_coords: Option<Vec<(u32, u32)>>,
 }
 
-fn run_vision_pipeline(cfg: &GocrConfig, w: &Loaded, x: Tensor, rope: &Rope, batch: usize, n_eff: usize) -> Result<Tensor> {
+fn run_vision_pipeline(cfg: &GocrConfig, w: &Loaded, x: Tensor, rope: &VisionRope, batch: usize, n_eff: usize) -> Result<Tensor> {
     let x = linear_bias(w, "patch_embed.proj", &x)?;
     let x = encode_blocks(cfg, w, x, rope, batch)?;
     // 2×2 패치 → 병합 토큰 하나: [M, 4, C] → [M, C, 4] 로 펴서 펼친 다운샘플 가중치와 맞춥니다.
@@ -221,7 +302,12 @@ fn run_vision_pipeline(cfg: &GocrConfig, w: &Loaded, x: Tensor, rope: &Rope, bat
     let x = linear_bias(w, "downsample", &x)?;
     // 병합기
     let h = linear(w, "merger.proj", &x)?;
-    let h = merger_norm(w, &h)?.gelu_erf()?;
+    let h = merger_norm(w, &h)?;
+    let h = if !h.device().is_cpu() && verify::vis_ops_trusted(h.device()) {
+        candle_core::vis_ops::fused_bias_gelu(&h, None, candle_core::vis_ops::GeluMode::ExactErf)?
+    } else {
+        h.gelu_erf()?
+    };
     let h_f32 = if h.dtype() == DType::F32 { h } else { h.to_dtype(DType::F32)? };
     let act = w.fused_gate_up_silu(
         &format!("{P}.merger.gate_proj.weight"),
@@ -236,7 +322,7 @@ fn prepare_pruned_input(
     img: &PreparedImage,
     plan: &zoro_runtime::vision_prune::PrunedGrid,
     device: &Device,
-) -> Result<(Tensor, Rope, usize)> {
+) -> Result<(Tensor, VisionRope, usize)> {
     let plen = cfg.patch_len();
     let n_kept = plan.kept_patch_indices.len();
     let mut kept_px = Vec::with_capacity(n_kept * plen);
@@ -244,11 +330,20 @@ fn prepare_pruned_input(
         let off = pidx as usize * plen;
         kept_px.extend_from_slice(&img.patches[off..off + plen]);
     }
-    let full_rope = vision_rope(cfg, img.grid_h, img.grid_w, device)?;
+    let full = vision_rope_parts(cfg, img.grid_h, img.grid_w, device)?;
     let idx_t = Tensor::from_slice(&plan.kept_patch_indices, (n_kept,), device)?;
-    let cos = full_rope.cos().index_select(&idx_t, 0)?;
-    let sin = full_rope.sin().index_select(&idx_t, 0)?;
-    Ok((Tensor::from_vec(kept_px, (n_kept, plen), device)?, Rope::from_tables(cos, sin)?, n_kept))
+    let cos = full.rope.cos().index_select(&idx_t, 0)?;
+    let sin = full.rope.sin().index_select(&idx_t, 0)?;
+    let patch_yx = full.patch_yx.index_select(&idx_t, 0)?;
+    Ok((
+        Tensor::from_vec(kept_px, (n_kept, plen), device)?,
+        VisionRope {
+            rope: Rope::from_tables(cos, sin)?,
+            patch_yx,
+            inv_freq: full.inv_freq,
+        },
+        n_kept,
+    ))
 }
 
 /// 프루닝 모드(`Off | Halo1HopScatter | Halo1HopDrop`)와 선택적 전경 힌트로 이미지 한 장을 인코딩합니다.
@@ -271,7 +366,7 @@ pub fn encode_with_prune(
         let n = img.n_patches();
         (
             Tensor::from_slice(&img.patches, (n, cfg.patch_len()), device)?,
-            vision_rope(cfg, img.grid_h, img.grid_w, device)?,
+            vision_rope_parts(cfg, img.grid_h, img.grid_w, device)?,
             n,
         )
     };
@@ -308,7 +403,7 @@ pub fn encode_batch(cfg: &GocrConfig, w: &Loaded, imgs: &[&PreparedImage], devic
     let n = batch * first.n_patches();
     let patches: Vec<f32> = imgs.iter().flat_map(|i| i.patches.iter().copied()).collect();
     let x = Tensor::from_vec(patches, (n, cfg.patch_len()), device)?;
-    let rope = vision_rope(cfg, first.grid_h, first.grid_w, device)?;
+    let rope = vision_rope_parts(cfg, first.grid_h, first.grid_w, device)?;
     run_vision_pipeline(cfg, w, x, &rope, batch, n)
 }
 
@@ -590,7 +685,7 @@ mod tests {
     fn rope_tables_use_row_then_column_positions() -> Result<()> {
         let c = cfg();
         // 패치 4×2, 병합 2: 병합 행 2 × 병합 열 1
-        let rope = vision_rope(&c, 4, 2, &Device::Cpu)?;
+        let rope = vision_rope_parts(&c, 4, 2, &Device::Cpu)?.rope;
         let x = Tensor::ones((1, 8, c.v_head_dim() * 4), DType::F32, &Device::Cpu);
         assert!(x.is_ok());
         // v_head_dim 16: half 8, 축당 주파수 4. 첫 패치(0,0)는 모든 각이 0 이라 항등

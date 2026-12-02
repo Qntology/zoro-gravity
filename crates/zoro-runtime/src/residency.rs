@@ -261,6 +261,9 @@ impl Loaded {
         if calib_inputs::on() {
             calib_inputs::record(name, x)?;
         }
+        if hessian::on() {
+            hessian::record(name, x)?;
+        }
         match self.get(name)? {
             // CUDA · Metal 의 기본 곱은 활성값 정밀도를 낮추거나 호스트로 풀 수 있습니다.
             // candle@881b3c8 의 Metal 네이티브 Q8 `forward_exact` 와 CUDA 정확한 곱을 함께 씁니다.
@@ -274,31 +277,46 @@ impl Loaded {
     }
 
     /// 단일 라운딩 융합 W8A16 SwiGLU (`silu(x @ gateᵀ) * (x @ upᵀ)`).
-    /// CUDA/ROCm 디코드(`M <= 8`)에서 두 가중치가 모두 Q8_0 `QTensor` 이면 `x` 를 1회만 읽고
-    /// 중간 `[M, I]` 텐서를 HBM 에 쓰지 않고 커널 1회로 계산합니다. 그 외는 기존 경로로 폴백합니다.
+    /// CUDA/ROCm 디코드(`M <= 8`)에서 `Q8_0`/`Q4_0`/`Q4K`/`Q5K`/`Q6K`, `NVFP4`/`NVFP8`, 또는
+    /// `Bonsai` 가중치 쌍이면 `x` 를 1회만 읽고 커널 1회로 계산합니다. 그 외는 기존 경로로 폴백합니다.
     pub fn fused_gate_up_silu(&self, gate_name: &str, up_name: &str, x: &Tensor) -> Result<Tensor> {
         if !imatrix::on()
             && !calib_inputs::on()
+            && !hessian::on()
             && (x.device().is_cuda() || x.device().is_rocm())
             && matches!(x.dtype(), DType::F16 | DType::BF16 | DType::F32)
         {
             let k = *x.dims().last().unwrap_or(&0);
             let m = if k > 0 { x.elem_count() / k } else { 0 };
             if m > 0 && m <= 8 {
-                if let (Weight::Quant(g), Weight::Quant(u)) = (self.get(gate_name)?, self.get(up_name)?) {
-                    if let (
-                        candle_core::quantized::QMatMul::QTensor(gt),
-                        candle_core::quantized::QMatMul::QTensor(ut),
-                    ) = (g, u)
-                    {
-                        if gt.dtype() == candle_core::quantized::GgmlDType::Q8_0
-                            && ut.dtype() == candle_core::quantized::GgmlDType::Q8_0
-                            && gt.device().same_device(x.device())
-                            && ut.device().same_device(x.device())
+                match (self.get(gate_name)?, self.get(up_name)?) {
+                    (Weight::Quant(g), Weight::Quant(u)) => {
+                        if let (
+                            candle_core::quantized::QMatMul::QTensor(gt),
+                            candle_core::quantized::QMatMul::QTensor(ut),
+                        ) = (g, u)
                         {
-                            return Ok(gt.fused_gate_up_silu(ut, x)?);
+                            use candle_core::quantized::GgmlDType;
+                            let supported = matches!(
+                                gt.dtype(),
+                                GgmlDType::Q8_0 | GgmlDType::Q4_0 | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K
+                            );
+                            if supported
+                                && gt.dtype() == ut.dtype()
+                                && gt.device().same_device(x.device())
+                                && ut.device().same_device(x.device())
+                            {
+                                return Ok(gt.fused_gate_up_silu(ut, x)?);
+                            }
                         }
                     }
+                    (Weight::Nvfp(g), Weight::Nvfp(u)) => {
+                        return Ok(g.fused_gate_up_silu(u, x)?);
+                    }
+                    (Weight::Bonsai(g), Weight::Bonsai(u)) => {
+                        return crate::bonsai::BonsaiWeight::forward_pair_silu(g, u, x);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -348,6 +366,73 @@ pub mod imatrix {
             if e.0.len() == cols {
                 e.0.iter_mut().zip(&s).for_each(|(a, b)| *a += *b as f64);
                 e.1 += rows as u64;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 블록 대각 입력 헤시안 `H_b = X_b^T X_b` (`B <= 256`) 수집기 (GPTQ 열 오차 보상 양자화용).
+pub mod hessian {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    use anyhow::Result;
+    use candle_core::{DType, Device, Tensor, D};
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static ACC: Mutex<Option<HashMap<String, (usize, Vec<f32>)>>> = Mutex::new(None);
+
+    pub fn on() -> bool {
+        ON.load(Ordering::Relaxed)
+    }
+
+    pub fn start() {
+        *ACC.lock().unwrap_or_else(|p| p.into_inner()) = Some(HashMap::new());
+        ON.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stop() -> HashMap<String, (usize, Vec<f32>)> {
+        ON.store(false, Ordering::Relaxed);
+        ACC.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default()
+    }
+
+    fn pick_block_dim(cols: usize) -> Option<usize> {
+        [256usize, 128, 64, 32, 16]
+            .into_iter()
+            .find(|&b| cols > 0 && cols.is_multiple_of(b))
+    }
+
+    pub(super) fn record(name: &str, x: &Tensor) -> Result<()> {
+        let cols = x.dim(D::Minus1)?;
+        let Some(bdim) = pick_block_dim(cols) else {
+            return Ok(());
+        };
+        let rows = x.elem_count() / cols.max(1);
+        if rows == 0 {
+            return Ok(());
+        }
+        let nb = cols / bdim;
+        // [rows, nb, bdim] -> [nb, rows, bdim]; batched H_b = [nb, bdim, bdim] on target device
+        let xb = x
+            .reshape((rows, nb, bdim))?
+            .to_dtype(DType::F32)?
+            .transpose(0, 1)?
+            .contiguous()?;
+        let hb = xb.transpose(1, 2)?.contiguous()?.matmul(&xb)?;
+        let vals = hb.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+        let mut g = ACC.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(map) = g.as_mut() {
+            let entry = map
+                .entry(name.to_string())
+                .or_insert_with(|| (bdim, vec![0.0f32; nb * bdim * bdim]));
+            if entry.0 == bdim && entry.1.len() == vals.len() {
+                for (dst, &src) in entry.1.iter_mut().zip(&vals) {
+                    if src.is_finite() {
+                        *dst += src;
+                    }
+                }
             }
         }
         Ok(())

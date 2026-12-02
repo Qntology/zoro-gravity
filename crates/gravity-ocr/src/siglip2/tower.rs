@@ -6,6 +6,7 @@ use candle_core::{DType, Tensor};
 use super::config::{Tower, NORM_EPS};
 use zoro_runtime::attention::{full_attention, layer_norm, ATTN_QUERY_CHUNK};
 use zoro_runtime::residency::Loaded;
+use zoro_runtime::verify;
 
 pub(super) struct Stack<'a> {
     pub w: &'a Loaded,
@@ -30,11 +31,28 @@ impl Stack<'_> {
     }
 
     pub fn norm(&self, name: &str, x: &Tensor) -> Result<Tensor> {
-        layer_norm(x, &self.tensor(&format!("{name}.weight"))?, &self.tensor(&format!("{name}.bias"))?, NORM_EPS)
+        let w = self.tensor(&format!("{name}.weight"))?;
+        let b = self.tensor(&format!("{name}.bias"))?;
+        if !x.device().is_cpu() && verify::vis_ops_trusted(x.device()) {
+            return Ok(candle_core::vis_ops::fused_res_layernorm_ls(
+                x, None, None, Some(&w), Some(&b), NORM_EPS as f32, DType::F32,
+            )?.1);
+        }
+        layer_norm(x, &w, &b, NORM_EPS)
     }
 
     pub fn mlp(&self, name: &str, x: &Tensor) -> Result<Tensor> {
-        let h = self.linear(&format!("{name}.fc1"), x)?.gelu()?;
+        let fc1 = self.w.linear(&format!("{}.{name}.fc1.weight", self.prefix), x)?;
+        let b1 = self.tensor(&format!("{name}.fc1.bias"))?;
+        let h = if !fc1.device().is_cpu() && verify::vis_ops_trusted(fc1.device()) {
+            candle_core::vis_ops::fused_bias_gelu(
+                &fc1,
+                Some(&b1),
+                candle_core::vis_ops::GeluMode::PytorchTanh,
+            )?
+        } else {
+            fc1.broadcast_add(&b1)?.gelu()?
+        };
         self.linear(&format!("{name}.fc2"), &h)
     }
 
@@ -72,11 +90,110 @@ impl Stack<'_> {
         Ok((x + h)?)
     }
 
-    /// 인코더 전체. `x`: `[B, T, D]`
+    /// 인코더 전체. `x`: `[B, T, D]`. GPU 에서는 잔차+Chan-Welford LayerNorm 을 교차 층 퓨전으로 실행합니다.
     pub fn encoder(&self, mut x: Tensor) -> Result<Tensor> {
+        if !x.device().is_cpu() && self.cfg.layers > 0 && verify::vis_ops_trusted(x.device()) {
+            let eps = NORM_EPS as f32;
+            let mut h = candle_core::vis_ops::fused_res_layernorm_ls(
+                &x,
+                None,
+                None,
+                Some(&self.tensor("encoder.layers.0.layer_norm1.weight")?),
+                Some(&self.tensor("encoder.layers.0.layer_norm1.bias")?),
+                eps,
+                DType::F32,
+            )?.1;
+            for i in 0..self.cfg.layers {
+                let b = format!("encoder.layers.{i}");
+                let attn = self.attention(&format!("{b}.self_attn"), &h)?;
+                let (x_mid, h_mlp) = candle_core::vis_ops::fused_res_layernorm_ls(
+                    &x,
+                    Some(&attn),
+                    None,
+                    Some(&self.tensor(&format!("{b}.layer_norm2.weight"))?),
+                    Some(&self.tensor(&format!("{b}.layer_norm2.bias"))?),
+                    eps,
+                    DType::F32,
+                )?;
+                let mlp = self.mlp(&format!("{b}.mlp"), &h_mlp)?;
+                if i + 1 < self.cfg.layers {
+                    let nb = format!("encoder.layers.{}", i + 1);
+                    let (x_next, h_next) = candle_core::vis_ops::fused_res_layernorm_ls(
+                        &x_mid,
+                        Some(&mlp),
+                        None,
+                        Some(&self.tensor(&format!("{nb}.layer_norm1.weight"))?),
+                        Some(&self.tensor(&format!("{nb}.layer_norm1.bias"))?),
+                        eps,
+                        DType::F32,
+                    )?;
+                    x = x_next;
+                    h = h_next;
+                } else {
+                    x = (x_mid + mlp)?;
+                }
+            }
+            return Ok(x);
+        }
         for i in 0..self.cfg.layers {
             x = self.layer(i, x)?;
         }
         Ok(x)
+    }
+
+    /// 비전 인코더 전체 + `post_layernorm` (마지막 블록 잔차 덧셈과 `post_layernorm` 까지 1회 커널로 퓨전).
+    pub fn encoder_post_norm(&self, mut x: Tensor, post_norm: &str) -> Result<Tensor> {
+        if !x.device().is_cpu() && self.cfg.layers > 0 && verify::vis_ops_trusted(x.device()) {
+            let eps = NORM_EPS as f32;
+            let mut h = candle_core::vis_ops::fused_res_layernorm_ls(
+                &x,
+                None,
+                None,
+                Some(&self.tensor("encoder.layers.0.layer_norm1.weight")?),
+                Some(&self.tensor("encoder.layers.0.layer_norm1.bias")?),
+                eps,
+                DType::F32,
+            )?.1;
+            for i in 0..self.cfg.layers {
+                let b = format!("encoder.layers.{i}");
+                let attn = self.attention(&format!("{b}.self_attn"), &h)?;
+                let (x_mid, h_mlp) = candle_core::vis_ops::fused_res_layernorm_ls(
+                    &x,
+                    Some(&attn),
+                    None,
+                    Some(&self.tensor(&format!("{b}.layer_norm2.weight"))?),
+                    Some(&self.tensor(&format!("{b}.layer_norm2.bias"))?),
+                    eps,
+                    DType::F32,
+                )?;
+                let mlp = self.mlp(&format!("{b}.mlp"), &h_mlp)?;
+                let (w_next, b_next) = if i + 1 < self.cfg.layers {
+                    let nb = format!("encoder.layers.{}", i + 1);
+                    (
+                        self.tensor(&format!("{nb}.layer_norm1.weight"))?,
+                        self.tensor(&format!("{nb}.layer_norm1.bias"))?,
+                    )
+                } else {
+                    (
+                        self.tensor(&format!("{post_norm}.weight"))?,
+                        self.tensor(&format!("{post_norm}.bias"))?,
+                    )
+                };
+                let (x_next, h_next) = candle_core::vis_ops::fused_res_layernorm_ls(
+                    &x_mid,
+                    Some(&mlp),
+                    None,
+                    Some(&w_next),
+                    Some(&b_next),
+                    eps,
+                    DType::F32,
+                )?;
+                x = x_next;
+                h = h_next;
+            }
+            return Ok(h);
+        }
+        let x = self.encoder(x)?;
+        self.norm(post_norm, &x)
     }
 }
