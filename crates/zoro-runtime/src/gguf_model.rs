@@ -54,13 +54,32 @@ pub fn load_active(model_dir: &Path) -> Result<ActiveModel> {
     load_record(model_dir, false)
 }
 
-/// [`load_active`] 와 같되, `device` 가 K 형식을 장치에서 곱하고 피라미드 파일(`ai::pyramid`)이 있으면 그 파일을 고릅니다
-/// (`BLUEPRINT_PYRAMID=0` 이면 늘 q8, `1` 이면 장치와 상관없이 있으면). 고른 양자화는 `quant` 에 `pyramid:<배분>` 으로 적힙니다.
+/// NVIDIA NV 티어 옵트인 오버라이드 (`nvfp8` | `nvfp4` | `hopper` | `ada` | `blackwell` | `off`).
+/// 미설정(또는 `off`/`auto`) 시 실기 FP8/FP4 MMA 검증 전까지 기본 K-피라미드(`pyramid`)를 유지합니다.
+pub const NV_TIER_ENV: &str = "ZOROGRAVITY_NV_TIER";
+
+/// [`load_active`] 와 같되, `ZOROGRAVITY_PYRAMID` 및 명시적 옵트인(`ZOROGRAVITY_NV_TIER`)에 따라 K-피라미드 또는 NVIDIA `NVFP8`/`NVFP4` 모델을 엽니다
+/// (`ZOROGRAVITY_PYRAMID=0` 이면 늘 q8).
 pub fn load_active_on(model_dir: &Path, device: &candle_core::Device) -> Result<ActiveModel> {
-    load_record(model_dir, super::pyramid::wanted(device))
+    let want_pyramid = super::pyramid::wanted(device);
+    let nv_pref = std::env::var(NV_TIER_ENV)
+        .ok()
+        .or_else(|| std::env::var("BLUEPRINT_NV_TIER").ok())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
+    load_record_with(model_dir, want_pyramid, device, nv_pref.as_deref())
 }
 
 fn load_record(model_dir: &Path, pyramid: bool) -> Result<ActiveModel> {
+    load_record_with(model_dir, pyramid, &candle_core::Device::Cpu, Some("off"))
+}
+
+fn load_record_with(
+    model_dir: &Path,
+    pyramid: bool,
+    _device: &candle_core::Device,
+    nv_override: Option<&str>,
+) -> Result<ActiveModel> {
     let record_path = model_dir.join("active.json");
     let record: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(&record_path)
@@ -80,21 +99,69 @@ fn load_record(model_dir: &Path, pyramid: bool) -> Result<ActiveModel> {
         .unwrap_or_else(|| model_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
     let mut mmproj_file = record["mmproj"].as_str().map(str::to_string);
     let mut sidecar_file: Option<String> = None;
-    let p = &record["pyramid"];
-    // 레시피 4 (기존 피라미드) · 5 (Ternary Bonsai + 사이드카) 파일을 엽니다.
-    let recipe_ok = matches!(p["recipe"].as_u64(), Some(4 | 5)) && (p["recipe"].as_u64() == Some(super::pyramid::RECIPE as u64) || p["recipe"].as_u64() == Some(4));
-    let sidecar_ok = match p["sidecar"].as_str() {
-        Some(sc) => model_dir.join(sc).exists(),
-        None => true,
+
+    let mut matched_nv = false;
+    // 실기 FP8/FP4 MMA 커널 검증 전까지는 기본값을 `pyramid` 로 유지하고, NVIDIA NV 티어는 명시적 옵트인일 때만 선택합니다.
+    let explicit_tier = match nv_override {
+        Some("off") | Some("auto") | None => None,
+        Some("nvfp8") | Some("hopper") | Some("ada") => Some(("nvfp8", nv_override)),
+        Some("nvfp4") | Some("blackwell") => Some(("nvfp4", nv_override)),
+        Some(other) => Some((other, None)),
     };
-    if let Some(pf) = p["file"].as_str().filter(|f| pyramid && recipe_ok && sidecar_ok && model_dir.join(f).exists()) {
-        // 비전 파일은 피라미드 쪽이 있으면 그것, 없으면(비전을 그대로 둔 배분) 원래 것
-        let vision = p["mmproj"].as_str().map(str::to_string).filter(|m| model_dir.join(m).exists());
-        if p["mmproj"].is_null() || vision.is_some() {
-            file = pf.to_string();
-            mmproj_file = vision.or(mmproj_file);
-            sidecar_file = p["sidecar"].as_str().map(str::to_string);
-            quant = format!("pyramid:{}", p["plan"].as_str().unwrap_or("?"));
+    if pyramid {
+        if let Some((canon_tier, alias)) = explicit_tier {
+            let candidates = match alias {
+                Some(a) if a != canon_tier => [canon_tier, a],
+                _ => [canon_tier, canon_tier],
+            };
+            for tier_key in candidates {
+                let nv = &record["nvidia"][tier_key];
+                if let Some(nf) = nv["file"].as_str().filter(|f| model_dir.join(f).exists()) {
+                    let sc_name = nv["sidecar"]
+                        .as_str()
+                        .or_else(|| nv["sidecar_nvfp8"].as_str());
+                    let sc_ok = match sc_name {
+                        Some(sc) => model_dir.join(sc).exists(),
+                        None => true,
+                    };
+                    let mm_ok = match nv["mmproj"].as_str() {
+                        Some(m) => model_dir.join(m).exists(),
+                        None => true,
+                    };
+                    if sc_ok && mm_ok {
+                        file = nf.to_string();
+                        if nv["mmproj"].is_string() {
+                            mmproj_file = nv["mmproj"].as_str().map(str::to_string);
+                        }
+                        sidecar_file = sc_name.map(str::to_string);
+                        quant = format!("nvidia:{tier_key}:{}", nv["plan"].as_str().unwrap_or(tier_key));
+                        matched_nv = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !matched_nv {
+        let p = &record["pyramid"];
+        // 레시피 4 (기존 피라미드) · 5 (Ternary Bonsai) · 6 (NVIDIA NVFP4/NVFP8 옵트인 지원) 파일을 엽니다.
+        let recipe_ok = matches!(p["recipe"].as_u64(), Some(4 | 5 | 6))
+            && p["recipe"].as_u64().is_some_and(|r| r <= super::pyramid::RECIPE as u64);
+        let picked_sc = p["sidecar"].as_str();
+        let sidecar_ok = match picked_sc {
+            Some(sc) => model_dir.join(sc).exists(),
+            None => true,
+        };
+        if let Some(pf) = p["file"].as_str().filter(|f| pyramid && recipe_ok && sidecar_ok && model_dir.join(f).exists()) {
+            // 비전 파일은 피라미드 쪽이 있으면 그것, 없으면(비전을 그대로 둔 배분) 원래 것
+            let vision = p["mmproj"].as_str().map(str::to_string).filter(|m| model_dir.join(m).exists());
+            if p["mmproj"].is_null() || vision.is_some() {
+                file = pf.to_string();
+                mmproj_file = vision.or(mmproj_file);
+                sidecar_file = picked_sc.map(str::to_string);
+                quant = format!("pyramid:{}", p["plan"].as_str().unwrap_or("?"));
+            }
         }
     }
     let quant = quant.as_str();
@@ -174,6 +241,58 @@ mod tests {
         assert_eq!(m.mmproj, None, "파일이 없으면 판단은 그대로 돕니다");
         std::fs::write(dir.join("mmproj-tiny-bf16.gguf"), b"")?;
         assert_eq!(load_active(&dir)?.mmproj, Some(dir.join("mmproj-tiny-bf16.gguf")));
+
+        // Verify default stays on pyramid even when nvidia tiers exist, and opt-in selects nvfp8 / nvfp4 (with alias support)
+        let mut pyr_f = File::create(dir.join("tiny-pyramid.gguf"))?;
+        gguf_file::write(&mut pyr_f, &meta_refs, &[("token_embd.weight", &t)])?;
+        drop(pyr_f);
+        let mut nv8_f = File::create(dir.join("tiny-nvfp8.gguf"))?;
+        gguf_file::write(&mut nv8_f, &meta_refs, &[("token_embd.weight", &t)])?;
+        drop(nv8_f);
+        std::fs::write(dir.join("tiny-nvfp8.safetensors"), b"{}")?;
+        let mut nv4_f = File::create(dir.join("tiny-nvfp4.gguf"))?;
+        gguf_file::write(&mut nv4_f, &meta_refs, &[("token_embd.weight", &t)])?;
+        drop(nv4_f);
+        std::fs::write(dir.join("tiny-nvfp4.safetensors"), b"{}")?;
+        std::fs::write(
+            dir.join("active.json"),
+            serde_json::json!({
+                "model": "tiny",
+                "active": "q8",
+                "file": "tiny-q8.gguf",
+                "mmproj": "mmproj-tiny-bf16.gguf",
+                "pyramid": {
+                    "plan": "zoro-safe",
+                    "file": "tiny-pyramid.gguf",
+                    "recipe": 6
+                },
+                "nvidia": {
+                    "nvfp8": {
+                        "plan": "zoro-nvfp8",
+                        "file": "tiny-nvfp8.gguf",
+                        "sidecar": "tiny-nvfp8.safetensors",
+                        "mmproj": "mmproj-tiny-bf16.gguf"
+                    },
+                    "nvfp4": {
+                        "plan": "zoro-nvfp4",
+                        "file": "tiny-nvfp4.gguf",
+                        "sidecar": "tiny-nvfp4.safetensors",
+                        "mmproj": "mmproj-tiny-bf16.gguf"
+                    }
+                }
+            })
+            .to_string(),
+        )?;
+        let def = load_record_with(&dir, true, &Device::Cpu, None)?;
+        assert_eq!(def.quant, "pyramid:zoro-safe");
+        let n8 = load_record_with(&dir, true, &Device::Cpu, Some("hopper"))?;
+        assert_eq!(n8.quant, "nvidia:nvfp8:zoro-nvfp8");
+        assert_eq!(n8.sidecar, Some(dir.join("tiny-nvfp8.safetensors")));
+        let n4 = load_record_with(&dir, true, &Device::Cpu, Some("nvfp4"))?;
+        assert_eq!(n4.quant, "nvidia:nvfp4:zoro-nvfp4");
+        assert_eq!(n4.sidecar, Some(dir.join("tiny-nvfp4.safetensors")));
+        let n4_alias = load_record_with(&dir, true, &Device::Cpu, Some("blackwell"))?;
+        assert_eq!(n4_alias.quant, "nvidia:nvfp4:zoro-nvfp4");
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

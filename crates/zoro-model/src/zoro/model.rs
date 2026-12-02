@@ -834,14 +834,13 @@ impl ZoroModel {
         let mut ids = prompt.to_vec();
         ids.extend_from_slice(&targets[..targets.len() - 1]);
         self.check_ids(&ids)?;
-        let mut res = self.residency.lock().unwrap_or_else(|p| p.into_inner());
-        let device = res.device().clone();
-        let loaded = res.enter(&self.spec, &self.generation_phase())?;
-        let (blocks, output, table) = (&loaded[0], &loaded[1], &loaded[2]);
-        let mut state = self.new_state();
-        let h = self.advance(blocks, output, &device, &mut state, &ids)?;
+        // Stream transformer blocks in chunks when full-model residency exceeds VRAM budget (e.g. 4 GB RTX 3050).
+        let h = self.hidden_states(&ids)?;
         let rows = h.narrow(0, prompt.len() - 1, targets.len())?.contiguous()?;
-        head::score(table, "token_embd.weight", self.current_head().as_deref(), &rows, targets)
+        let projection = if self.current_head().is_some() { Group::Head } else { Group::Embedding };
+        let mut res = self.residency.lock().unwrap_or_else(|p| p.into_inner());
+        let loaded = res.enter(&self.spec, &Phase::new("zoro:score_head", [projection]))?;
+        head::score(&loaded[0], "token_embd.weight", self.current_head().as_deref(), &rows, targets)
     }
 
     pub fn new_state(&self) -> ZoroState {

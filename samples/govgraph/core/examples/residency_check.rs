@@ -48,8 +48,8 @@ fn main() -> Result<()> {
     let device = accel::select_device()?;
     let zoro = spec("zoro", ModelId::Zoro, &device)?;
     let gocr = spec("GravityOCR-KO", ModelId::Gocr, &device)?;
-    let zoro_blocks = zoro.file.meta_usize("zoro.block_count")? as usize;
-    let gocr_blocks = gocr.file.meta_usize("gocr.block_count")? as usize;
+    let zoro_blocks = zoro.file.meta_usize(&format!("{}.block_count", zoro.file.meta_str("general.architecture")?))? as usize;
+    let gocr_blocks = gocr.file.meta_usize(&format!("{}.block_count", gocr.file.meta_str("general.architecture")?))? as usize;
 
     let mut res = Residency::new(device.clone(), Budget::auto(&device));
     println!(

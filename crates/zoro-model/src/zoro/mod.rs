@@ -121,15 +121,38 @@ impl ZoroBackbone {
         if active.architecture != "zoro" {
             bail!("zoro 모델 폴더가 아닙니다: {} ({})", model_dir.display(), active.architecture);
         }
-        let file = Arc::new(WeightFile::open(&active.path)?);
-        let sidecar = active.open_sidecar()?;
+        Self::open_paths_with_sidecar(
+            model_dir,
+            &active.path,
+            active.mmproj.as_deref(),
+            active.sidecar.as_deref(),
+            residency,
+            mode,
+        )
+    }
+
+    /// 명시적 GGUF · mmproj · sidecar 경로로 Zoro 백본을 엽니다 (검증/벤치마크용).
+    pub fn open_paths_with_sidecar(
+        model_dir: &Path,
+        path: &Path,
+        mmproj: Option<&Path>,
+        sidecar_path: Option<&Path>,
+        residency: SharedResidency,
+        mode: StreamMode,
+    ) -> Result<Self> {
+        let file = Arc::new(WeightFile::open(path)?);
+        let sidecar = sidecar_path
+            .filter(|p| p.exists())
+            .map(zoro_runtime::bonsai::BonsaiSidecar::open)
+            .transpose()?
+            .map(Arc::new);
         let tokenizer = ModelTokenizer::from_file(&model_dir.join("tokenizer.json"))?;
         // GGUF 에 없으면 모델 폴더의 설정을 씁니다 (예전에 변환한 파일).
         let diffusion = BlockDiffusion::resolve(&file, model_dir)?;
         let mut model = ZoroModel::new_with_sidecar(file, sidecar, residency, mode)?.with_diffusion(diffusion)?.with_trim(&tokenizer)?;
-        if let Some(path) = &active.mmproj {
+        if let Some(mm) = mmproj.filter(|p| p.exists()) {
             // 매핑만 합니다. 비전 단계가 없으면 이 파일의 텐서는 읽지 않습니다.
-            model = model.with_mmproj(Arc::new(WeightFile::open(path)?));
+            model = model.with_mmproj(Arc::new(WeightFile::open(mm)?));
         }
         model.announce();
         let speculation = match zoro_runtime::env::var("ZORO_SPECULATION").ok_or(()) {
