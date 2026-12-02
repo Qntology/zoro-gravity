@@ -40,11 +40,13 @@ pub const PYRAMID_ENV: &str = "ZOROGRAVITY_PYRAMID";
 pub const META_PLAN: &str = "blueprint.pyramid.plan";
 pub const META_SOURCE: &str = "blueprint.pyramid.source";
 pub const META_RECIPE: &str = "blueprint.pyramid.recipe";
+pub const META_SIDECAR: &str = "blueprint.pyramid.sidecar";
 /// 인코더 · 배분 규칙의 번호. 바꾸면 앱이 피라미드 파일을 다시 만듭니다 ([`ensure`]).
 /// 1: q8 파일에서 다시 양자화(폐기), 2: 원본 BF16 에서 quant.py 척도 탐색으로 한 번 양자화,
 /// 3: 출력 투영 잘라 내기(`ai::trim`, 잘린 행 버림 · 문자 체계 규칙 · 64 배수),
-/// 4: 한자를 쓰는 언어(ja · zh)면 한자 토큰 전부 (상위 4,096 개만이면 일본어 한자가 간체로 바뀜)
-pub const RECIPE: u32 = 4;
+/// 4: 한자를 쓰는 언어(ja · zh)면 한자 토큰 전부 (상위 4,096 개만이면 일본어 한자가 간체로 바뀜),
+/// 5: Ternary Bonsai `Q2_0_G128` + Hadamard + `BF16` 데드존 구제 · 경계 하이웨이 사이드카 지원
+pub const RECIPE: u32 = 5;
 /// 한 번에 읽어 양자화하는 원소 수 (메모리를 묶어 둠)
 const CHUNK_ELEMS: usize = 1 << 22;
 const ALIGN: u64 = 32;
@@ -502,6 +504,29 @@ fn gocr_text_f32_all(name: &str) -> Option<GgmlDType> {
     gocr_text_f32(name)
 }
 
+/// gocr 언어 (Bonsai): 경계(0, 15) · 전 층 어텐션(q/k/v/output) Q8_0 보호, 중간 blk.1..=14 FFN 은 사이드카 Ternary Bonsai (`r=8`).
+fn gocr_bonsai_text(name: &str) -> Option<GgmlDType> {
+    let (i, role) = block_role(name)?;
+    Some(match (i, role) {
+        (0 | 15, _) => Q8_0,
+        (_, "attn_q" | "attn_k" | "attn_v" | "attn_output") => Q8_0,
+        _ => return None,
+    })
+}
+
+/// gocr 비전 (Bonsai): blocks.16..=22 · downsample · merger 는 Q8_0/Q6_K 보호, blocks.1..=15 MLP 는 사이드카 Ternary Bonsai (`r=8`), 나머지 `gocr_vision`.
+fn gocr_bonsai_vision(name: &str) -> Option<GgmlDType> {
+    if name == "model.visual.downsample.weight" || (name.starts_with("model.visual.merger.") && name.ends_with("proj.weight")) {
+        return Some(Q8_0);
+    }
+    let (i, role) = vision_role(name)?;
+    if (1..=15).contains(&i) && matches!(role, "mlp.gate_proj" | "mlp.up_proj" | "mlp.down_proj") {
+        // 사이드카로 빠지는 텐서 외 비전 어텐션은 gocr_vision 과 동일하게 Q4K/Q5K 보호
+        return None;
+    }
+    gocr_vision_with(name, Some(Q8_0))
+}
+
 /// gocr 출력 투영: 남긴 행 Q5_K (gravity-ocr 패키지와 같은 형식)
 pub const GOCR_HEAD: HeadPlan = HeadPlan { kept: Q5K };
 /// gocr 출력 투영을 정밀도 손실 없이 잘라 내기만: 남긴 행 Q8_0 (q8 파일의 행 그대로)
@@ -522,6 +547,8 @@ pub fn gocr_plan(name: &str) -> Option<Plan> {
         "vision+head" => p("vision+head", keep, gocr_vision, Some(GOCR_HEAD_Q8)),
         "vision-q8+head" => p("vision-q8+head", keep, gocr_vision_q8, Some(GOCR_HEAD_Q8)),
         "vision-q6+head" => p("vision-q6+head", keep, gocr_vision_q6, Some(GOCR_HEAD_Q8)),
+        "bonsai+head" => p("bonsai+head", gocr_bonsai_text, gocr_bonsai_vision, Some(GOCR_HEAD_Q8)),
+        "bonsai-text+head" => p("bonsai-text+head", gocr_bonsai_text, gocr_vision_q8, Some(GOCR_HEAD_Q8)),
         "head" => p("head", keep, keep, Some(GOCR_HEAD_Q8)),
         "f32" => p("f32", gocr_text_f32_all, keep, None),
         "f32+vision" => p("f32+vision", gocr_text_f32_all, gocr_vision, None),
@@ -551,6 +578,14 @@ pub struct ZoroSpec {
 
 /// 지시문의 표: 마지막 층과 주의 · 선형 주의 게이트는 Q8_0 · Q6_K 로 보호, 가운데 층 FFN 은 Q4_K · Q5_K 혼합
 pub const ZORO_SPEC: ZoroSpec = ZoroSpec { first: 4, last: 4, edge: Q8_0, attn: Q6K, ffn_in: Q4K, ffn_out: Q5K };
+/// 균형형 피라미드: 경계 4+4 층과 주의 전부는 Q8_0, 가운데 FFN 은 Q5_K / Q6_K
+pub const ZORO_BALANCED: ZoroSpec = ZoroSpec { first: 4, last: 4, edge: Q8_0, attn: Q8_0, ffn_in: Q5K, ffn_out: Q6K };
+/// 대칭 Q6_K 피라미드: 경계 4+4 층과 주의 전부는 Q8_0, 가운데 FFN 전부는 대칭 Q6_K
+pub const ZORO_Q6: ZoroSpec = ZoroSpec { first: 4, last: 4, edge: Q8_0, attn: Q8_0, ffn_in: Q6K, ffn_out: Q6K };
+/// 확장 경계(6+6) Q6_K 피라미드: 전체 주의 층(27) 포함 경계 6+6 층과 주의 전부는 Q8_0, 가운데 FFN 은 Q6_K
+pub const ZORO_Q6_EDGE6: ZoroSpec = ZoroSpec { first: 6, last: 6, edge: Q8_0, attn: Q8_0, ffn_in: Q6K, ffn_out: Q6K };
+/// 안정 최우선 피라미드: 경계 6+6 층 · 주의 전부 · 잔차 합류(`ffn_down`)는 Q8_0 유지, 가운데 FFN `gate`/`up` 만 대칭 Q6_K
+pub const ZORO_SAFE: ZoroSpec = ZoroSpec { first: 6, last: 6, edge: Q8_0, attn: Q8_0, ffn_in: Q6K, ffn_out: Q8_0 };
 
 /// Zoro-1 텐서 하나의 형식 (`spec` 대로). 선형 주의의 작은 텐서(ssm_alpha · ssm_beta · conv1d · 정규화)는 저장된 그대로입니다.
 pub fn zoro_type(spec: ZoroSpec, layers: usize, name: &str) -> Option<GgmlDType> {
@@ -564,6 +599,18 @@ pub fn zoro_type(spec: ZoroSpec, layers: usize, name: &str) -> Option<GgmlDType>
     }
 }
 
+/// 경계(6+6)와 4층마다 놓인 전체 주의 블록(`i % 4 == 3`)을 모두 `spec.edge` 로 보호하고, 가운데 선형 주의(Gated DeltaNet) 블록의 FFN 만 압축합니다.
+pub fn zoro_hybrid_type(spec: ZoroSpec, layers: usize, name: &str) -> Option<GgmlDType> {
+    let (i, role) = block_role(name)?;
+    let protected = i < spec.first || i + spec.last >= layers || i % 4 == 3;
+    match role {
+        "ffn_gate" | "ffn_up" => Some(if protected { spec.edge } else { spec.ffn_in }),
+        "ffn_down" => Some(if protected { spec.edge } else { spec.ffn_out }),
+        "attn_q" | "attn_k" | "attn_v" | "attn_output" | "attn_qkv" | "attn_gate" | "ssm_out" => Some(if protected { spec.edge } else { spec.attn }),
+        _ => None,
+    }
+}
+
 /// Zoro-1 의 층 수 (GGUF `zoro.block_count`)
 pub const ZORO_LAYERS: usize = 32;
 
@@ -571,12 +618,161 @@ fn zoro_spec_text(name: &str) -> Option<GgmlDType> {
     zoro_type(ZORO_SPEC, ZORO_LAYERS, name)
 }
 
-/// 이름으로 고르는 Zoro-1 배분. 비전(mmproj)은 원본 BF16 그대로 둡니다 (Zoro-1 비전은 다국어 판독 경로에서만 올라옴).
+fn zoro_balanced_text(name: &str) -> Option<GgmlDType> {
+    zoro_type(ZORO_BALANCED, ZORO_LAYERS, name)
+}
+
+fn zoro_q6_text(name: &str) -> Option<GgmlDType> {
+    zoro_type(ZORO_Q6, ZORO_LAYERS, name)
+}
+
+fn zoro_q6_edge6_text(name: &str) -> Option<GgmlDType> {
+    zoro_type(ZORO_Q6_EDGE6, ZORO_LAYERS, name)
+}
+
+fn zoro_safe_text(name: &str) -> Option<GgmlDType> {
+    zoro_type(ZORO_SAFE, ZORO_LAYERS, name)
+}
+
+fn zoro_hybrid_q6_text(name: &str) -> Option<GgmlDType> {
+    zoro_hybrid_type(ZORO_Q6_EDGE6, ZORO_LAYERS, name)
+}
+
+fn zoro_hybrid_safe_text(name: &str) -> Option<GgmlDType> {
+    zoro_hybrid_type(ZORO_SAFE, ZORO_LAYERS, name)
+}
+
+/// Case B2 (`zoro-bonsai`): 경계 0..4 · 28..32 주의 Q8_0 · FFN Q4_K, 중간 전역 주의(q/k/gate) Q6_K,
+/// 나머지 blk.4..27 몸통은 사이드카 Ternary Bonsai (`Q2_0_G128` + `r=8`) + 7개 경계 하이웨이.
+fn zoro_bonsai_text(name: &str) -> Option<GgmlDType> {
+    let (i, role) = block_role(name)?;
+    let edge = i < 4 || i + 4 >= ZORO_LAYERS;
+    if edge {
+        return match role {
+            "ffn_gate" | "ffn_up" | "ffn_down" => Some(Q4K),
+            "attn_q" | "attn_k" | "attn_v" | "attn_output" | "attn_qkv" | "attn_gate" | "ssm_out" => Some(Q8_0),
+            _ => None,
+        };
+    }
+    if i % 4 == 3 && matches!(role, "attn_q" | "attn_k" | "attn_gate") {
+        return Some(Q6K);
+    }
+    if role == "attn_gate" {
+        return Some(Q6K);
+    }
+    None
+}
+
+/// Case B1 (`zoro-bonsai-safe`): 경계 0..4 · 28..32 및 주의/GDN 전부 Q8_0/Q6_K 유지,
+/// 중간 blk.4..27 FFN (`ffn_gate`, `ffn_up`, `ffn_down`) 만 사이드카 Ternary Bonsai (`Q2_0_G128` + `r=8`) + 7개 경계 하이웨이.
+fn zoro_bonsai_safe_text(name: &str) -> Option<GgmlDType> {
+    let (i, role) = block_role(name)?;
+    let edge = i < 4 || i + 4 >= ZORO_LAYERS;
+    if edge {
+        return match role {
+            "ffn_gate" | "ffn_up" | "ffn_down" | "attn_q" | "attn_k" | "attn_v" | "attn_output" | "attn_qkv" | "attn_gate" | "ssm_out" => Some(Q8_0),
+            _ => None,
+        };
+    }
+    match role {
+        "attn_q" | "attn_k" => Some(Q8_0),
+        "attn_v" | "attn_output" | "attn_qkv" | "attn_gate" | "ssm_out" => Some(if i % 4 == 3 { Q8_0 } else { Q6K }),
+        _ => None,
+    }
+}
+
+/// Selective Hybrid Bonsai (`zoro-bonsai-hybrid`): 경계 0..6 · 26..32 · 전체 주의 블록(`i % 4 == 3`) ·
+/// 모든 어텐션/GDN 및 `ffn_down` 잔차 합류는 `Q8_0` 으로 보호하고,
+/// 가운데 선형 주의(DeltaNet `blk.6..25`, `i % 4 != 3`) 15개 블록의 `ffn_gate`/`ffn_up` (30개 행렬)만
+/// 사이드카 Ternary Bonsai (`Q2_0_G128` + `r=16`) + 7개 경계 하이웨이로 압축합니다.
+fn zoro_bonsai_hybrid_text(name: &str) -> Option<GgmlDType> {
+    let (i, role) = block_role(name)?;
+    let protected = i < 6 || i + 6 >= ZORO_LAYERS || i % 4 == 3;
+    match role {
+        "attn_q" | "attn_k" | "attn_v" | "attn_output" | "attn_qkv" | "attn_gate" | "ssm_out" | "ffn_down" => Some(Q8_0),
+        "ffn_gate" | "ffn_up" => protected.then_some(Q8_0),
+        _ => None,
+    }
+}
+
+/// Zoro-1 / Zoro / GravityOCR Ternary Bonsai 배분 여부
+pub fn is_bonsai_plan(name: &str) -> bool {
+    matches!(name, "zoro-bonsai" | "zoro-bonsai-safe" | "zoro-bonsai-hybrid" | "bonsai+head" | "bonsai-text+head")
+}
+
+/// 해당 배분에서 `tensor_name` 이 Ternary Bonsai 로 사이드카에 저장되는 경우 데드존 구제 랭크 `Some(r)` 를 돌려줍니다.
+pub fn bonsai_rescue_rank(plan: &Plan, tensor_name: &str) -> Option<usize> {
+    match plan.name {
+        "zoro-bonsai" => {
+            let (i, role) = block_role(tensor_name)?;
+            if !(4..28).contains(&i) {
+                return None;
+            }
+            let is_qk_full = i % 4 == 3 && matches!(role, "attn_q" | "attn_k");
+            if is_qk_full || role == "attn_gate" {
+                return None;
+            }
+            matches!(role, "ffn_gate" | "ffn_up" | "ffn_down" | "attn_v" | "attn_output" | "attn_qkv" | "ssm_out").then_some(8)
+        }
+        "zoro-bonsai-safe" => {
+            let (i, role) = block_role(tensor_name)?;
+            if !(4..28).contains(&i) {
+                return None;
+            }
+            matches!(role, "ffn_gate" | "ffn_up" | "ffn_down").then_some(8)
+        }
+        "zoro-bonsai-hybrid" => {
+            let (i, role) = block_role(tensor_name)?;
+            if !(6..26).contains(&i) || i % 4 == 3 {
+                return None;
+            }
+            matches!(role, "ffn_gate" | "ffn_up").then_some(16)
+        }
+        "bonsai+head" => {
+            if let Some((i, role)) = block_role(tensor_name) {
+                if (1..=14).contains(&i) && matches!(role, "ffn_gate_up" | "ffn_down") {
+                    return Some(8);
+                }
+            }
+            if let Some((i, role)) = vision_role(tensor_name) {
+                if (1..=15).contains(&i) && matches!(role, "mlp.gate_proj" | "mlp.up_proj" | "mlp.down_proj") {
+                    return Some(8);
+                }
+            }
+            None
+        }
+        "bonsai-text+head" => {
+            let (i, role) = block_role(tensor_name)?;
+            ((1..=14).contains(&i) && matches!(role, "ffn_gate_up" | "ffn_down")).then_some(12)
+        }
+        _ => None,
+    }
+}
+
+/// 해당 Bonsai 배분의 경계 `BF16` 하이웨이 `(층 번호, 병목 차원)` 목록
+pub fn bonsai_highways(plan: &Plan) -> &'static [(usize, usize)] {
+    match plan.name {
+        "zoro-bonsai" | "zoro-bonsai-safe" | "zoro-bonsai-hybrid" => &[(7, 64), (11, 64), (15, 64), (19, 64), (23, 64), (27, 64), (31, 64)],
+        "bonsai+head" | "bonsai-text+head" => &[(3, 48), (7, 48), (11, 48), (14, 48), (15, 48)],
+        _ => &[],
+    }
+}
+
+/// 이름으로 고르는 Zoro-1 / Zoro 배분. 비전(mmproj)은 원본 BF16 그대로 둡니다 (Zoro-1 비전은 다국어 판독 경로에서만 올라옴).
 pub fn zoro_plan(name: &str) -> Option<Plan> {
     let p = |name, text: Rule, head| Plan { name, text, vision: keep, head };
     Some(match name {
         "q8" => p("q8", keep, None),
         "zoro-spec" => p("zoro-spec", zoro_spec_text, None),
+        "zoro-balanced" => p("zoro-balanced", zoro_balanced_text, None),
+        "zoro-q6" => p("zoro-q6", zoro_q6_text, None),
+        "zoro-q6-edge6" => p("zoro-q6-edge6", zoro_q6_edge6_text, None),
+        "zoro-safe" => p("zoro-safe", zoro_safe_text, None),
+        "zoro-hybrid-q6" => p("zoro-hybrid-q6", zoro_hybrid_q6_text, None),
+        "zoro-hybrid-safe" => p("zoro-hybrid-safe", zoro_hybrid_safe_text, None),
+        "zoro-bonsai" => p("zoro-bonsai", zoro_bonsai_text, None),
+        "zoro-bonsai-safe" => p("zoro-bonsai-safe", zoro_bonsai_safe_text, None),
+        "zoro-bonsai-hybrid" => p("zoro-bonsai-hybrid", zoro_bonsai_hybrid_text, None),
         _ => return None,
     })
 }
@@ -715,11 +911,21 @@ pub fn head_source(model: &str) -> &'static str {
 
 /// 한 파일의 텐서 목록을 배분대로 만듭니다. 바꾸는 텐서는 원본(`original`, 없으면 원본 그대로 저장된 값)에서 한 번 양자화하고,
 /// 나머지는 저장된 바이트 그대로 옮깁니다. `head` 가 있으면 `head_source` 텐서(`output.weight`)를 남긴 행만으로 씁니다 (잘린 행은 버림).
-/// `imatrix` 가 있으면 K 형식을 그 열 가중으로 양자화합니다.
-fn plan_file(src: &Arc<WeightFile>, original: Option<&Arc<Original>>, rule: Rule, head: Option<(&str, &[u32], HeadPlan)>, imatrix: Option<&Arc<Imatrix>>) -> Result<Vec<OutTensor>> {
+/// `imatrix` 가 있으면 K 형식을 그 열 가중으로 양자화합니다. `omit` 가 true 인 텐서는 sidecar 에 저장되므로 GGUF 에서 제외합니다.
+fn plan_file_with(
+    src: &Arc<WeightFile>,
+    original: Option<&Arc<Original>>,
+    rule: Rule,
+    head: Option<(&str, &[u32], HeadPlan)>,
+    imatrix: Option<&Arc<Imatrix>>,
+    omit: &dyn Fn(&str) -> bool,
+) -> Result<Vec<OutTensor>> {
     let mut out = Vec::new();
     let weights_of = |name: &str, cols: usize| -> Option<Vec<f32>> { imatrix.and_then(|m| m.get(name).cloned()).filter(|w| w.len() == cols) };
     for name in src.names() {
+        if omit(&name) {
+            continue;
+        }
         let meta = src.info(&name)?;
         let (rows, cols) = rows_cols(&meta.dims);
         if let Some((head_source, ids, plan)) = head {
@@ -748,6 +954,11 @@ fn plan_file(src: &Arc<WeightFile>, original: Option<&Arc<Original>>, rule: Rule
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+fn plan_file(src: &Arc<WeightFile>, original: Option<&Arc<Original>>, rule: Rule, head: Option<(&str, &[u32], HeadPlan)>, imatrix: Option<&Arc<Imatrix>>) -> Result<Vec<OutTensor>> {
+    plan_file_with(src, original, rule, head, imatrix, &|_| false)
 }
 
 /// 저장된 텐서의 `ids` 번 행 바이트를 그대로 이어 붙입니다 (형식을 바꾸지 않는 행 고르기)
@@ -831,10 +1042,22 @@ pub fn needs_original(model_dir: &Path, model: &str, plan: &Plan) -> Result<bool
     let text = WeightFile::open(&model_dir.join(record_file(&record)?))?;
     let head = plan.head.filter(|hp| head_requantizes(&text, model, hp)).map(|_| head_source(model));
     let quantized = |f: &WeightFile, names: Vec<String>| names.iter().any(|n| f.info(n).is_ok_and(|m| !m.is_float()));
-    let mut any = quantized(&text, changed(&text, plan.text, head));
+    let mut text_names = changed(&text, plan.text, head);
+    for n in text.names() {
+        if bonsai_rescue_rank(plan, &n).is_some() && !text_names.contains(&n) {
+            text_names.push(n);
+        }
+    }
+    let mut any = quantized(&text, text_names);
     if let Some(m) = record["mmproj"].as_str() {
         let vision = WeightFile::open(&model_dir.join(m))?;
-        any |= quantized(&vision, changed(&vision, plan.vision, None));
+        let mut vis_names = changed(&vision, plan.vision, None);
+        for n in vision.names() {
+            if bonsai_rescue_rank(plan, &n).is_some() && !vis_names.contains(&n) {
+                vis_names.push(n);
+            }
+        }
+        any |= quantized(&vision, vis_names);
     }
     Ok(any)
 }
@@ -882,15 +1105,61 @@ pub fn build(model_dir: &Path, model: &str, plan: &Plan, corpus: &[String], imat
         None => None,
     };
     let stem = file_name.trim_end_matches(".gguf").replace("-q8", "");
+    let bonsai_mode = is_bonsai_plan(plan.name);
+    let suffix = if bonsai_mode { "bonsai" } else { "pyramid" };
+    let sidecar_name = bonsai_mode.then(|| format!("{stem}-sidecar-bf16.safetensors"));
+    if let Some(ref sc) = sidecar_name {
+        extra.push((META_SIDECAR.to_string(), Value::String(sc.clone())));
+    }
+
+    let mut sidecar_entries: Vec<(String, String, Vec<usize>, Vec<u8>)> = Vec::new();
+    let collect_bonsai_from = |file_src: &Arc<WeightFile>, sidecar_entries: &mut Vec<(String, String, Vec<usize>, Vec<u8>)>| -> Result<Vec<String>> {
+        let mut names_out = Vec::new();
+        for name in file_src.names() {
+            if let Some(rank) = bonsai_rescue_rank(plan, &name) {
+                let meta = file_src.info(&name)?;
+                let (rows, cols) = rows_cols(&meta.dims);
+                check_material(file_src, original.as_deref(), std::slice::from_ref(&name))?;
+                let w = material_rows(file_src, &name, original.as_deref(), 0, rows)?;
+                let im = imatrix.as_ref().and_then(|m| m.get(&name)).map(Vec::as_slice);
+                let enc = super::bonsai::encode_matrix_stage0(&w, rows, cols, &name, im, rank)?;
+                let nb = cols / zoro_cpu_kernels::bonsai::BLOCK_ELEMS;
+                sidecar_entries.push((format!("{name}.bonsai.blocks"), "U8".into(), vec![rows, nb * zoro_cpu_kernels::bonsai::BLOCK_BYTES], enc.blocks));
+                sidecar_entries.push((format!("{name}.bonsai.sign"), "U8".into(), vec![cols / 8], enc.sign));
+                if rank > 0 {
+                    sidecar_entries.push((format!("{name}.bonsai.rescue_a"), "BF16".into(), vec![rank, cols], enc.rescue_a_bf16));
+                    sidecar_entries.push((format!("{name}.bonsai.rescue_b"), "BF16".into(), vec![rows, rank], enc.rescue_b_bf16));
+                }
+                names_out.push(name);
+            }
+        }
+        Ok(names_out)
+    };
+
+    let bonsai_text_names = if bonsai_mode {
+        let b = collect_bonsai_from(&src, &mut sidecar_entries)?;
+        log(&format!("[Bonsai] {} {} · 언어 삼진 텐서 {}개 인코딩", model, plan.name, b.len()));
+        b
+    } else {
+        Vec::new()
+    };
+
     let mut built = Vec::new();
     // 언어를 그대로 두는 배분(비전만 바꿈)은 q8 파일을 그대로 씁니다 (같은 텐서를 한 번 더 쓰지 않음).
-    let text_file = if o_n + s_n == 0 && head.is_none() {
+    let text_file = if o_n + s_n == 0 && head.is_none() && bonsai_text_names.is_empty() {
         log(&format!("[피라미드] 언어는 그대로입니다 ({file_name})"));
         file_name.clone()
     } else {
-        let tensors = plan_file(&src, original.as_ref(), plan.text, head.as_ref().map(|(s, ids, hp)| (*s, ids.as_slice(), *hp)), imatrix.as_ref())?;
+        let tensors = plan_file_with(
+            &src,
+            original.as_ref(),
+            plan.text,
+            head.as_ref().map(|(s, ids, hp)| (*s, ids.as_slice(), *hp)),
+            imatrix.as_ref(),
+            &|n| bonsai_rescue_rank(plan, n).is_some(),
+        )?;
         let types = by_type(&tensors);
-        let path = dest.join(format!("{stem}-pyramid.gguf"));
+        let path = dest.join(format!("{stem}-{suffix}.gguf"));
         log(&format!("[피라미드] {} 쓰는 중 ({} 텐서)", path.display(), tensors.len()));
         let bytes = write_gguf(&path, &metadata_with(&src, extra.clone()), tensors)?;
         built.push(Built { path: path.clone(), bytes, by_type: types });
@@ -900,32 +1169,67 @@ pub fn build(model_dir: &Path, model: &str, plan: &Plan, corpus: &[String], imat
     if let Some(m) = mmproj_name.clone() {
         let vision = Arc::new(WeightFile::open(&model_dir.join(&m))?);
         let names = changed(&vision, plan.vision, None);
-        if names.is_empty() {
+        let bonsai_vision_names = if bonsai_mode {
+            collect_bonsai_from(&vision, &mut sidecar_entries)?
+        } else {
+            Vec::new()
+        };
+        if names.is_empty() && bonsai_vision_names.is_empty() {
             // 비전을 그대로 두는 배분이면 원래 mmproj 를 같이 씁니다 (같은 파일을 두 번 쓰지 않음).
             log(&format!("[피라미드] 비전은 그대로입니다 ({m})"));
         } else {
             let (o_n, s_n, worst) = check_material(&vision, original.as_deref(), &names)?;
-            log(&format!("[피라미드] 비전 재료: 원본 {o_n} · 저장값(BF16) {s_n} 텐서 (원본 대응 최대 상대오차 {worst:.4})"));
-            let tensors = plan_file(&vision, original.as_ref(), plan.vision, None, imatrix.as_ref())?;
+            log(&format!("[피라미드] 비전 재료: 원본 {o_n} · 저장값(BF16) {s_n} · Bonsai {} 텐서 (원본 대응 최대 상대오차 {worst:.4})", bonsai_vision_names.len()));
+            let tensors = plan_file_with(
+                &vision,
+                original.as_ref(),
+                plan.vision,
+                None,
+                imatrix.as_ref(),
+                &|n| bonsai_rescue_rank(plan, n).is_some(),
+            )?;
             let types = by_type(&tensors);
-            let name = m.replace("-bf16", "-pyramid");
+            let name = m.replace("-bf16", &format!("-{suffix}"));
             let path = dest.join(&name);
             log(&format!("[피라미드] {} 쓰는 중 ({} 텐서)", path.display(), tensors.len()));
-            let meta = metadata_with(
-                &vision,
-                vec![
-                    (META_PLAN.to_string(), Value::String(plan.name.to_string())),
-                    (META_SOURCE.to_string(), Value::String(material.to_string())),
-                    (META_RECIPE.to_string(), Value::U32(RECIPE)),
-                ],
-            );
+            let mut vextra = vec![
+                (META_PLAN.to_string(), Value::String(plan.name.to_string())),
+                (META_SOURCE.to_string(), Value::String(material.to_string())),
+                (META_RECIPE.to_string(), Value::U32(RECIPE)),
+            ];
+            if let Some(ref sc) = sidecar_name {
+                vextra.push((META_SIDECAR.to_string(), Value::String(sc.clone())));
+            }
+            let meta = metadata_with(&vision, vextra);
             let bytes = write_gguf(&path, &meta, tensors)?;
             built.push(Built { path, bytes, by_type: types });
             mmproj_name = Some(name);
         }
     }
+    if let Some(ref sc_name) = sidecar_name {
+        let hidden = src.meta_usize(&format!("{arch}.embedding_length"))? as usize;
+        for &(blk_idx, bn) in bonsai_highways(plan) {
+            let down_bytes = vec![0u8; bn * hidden * 2];
+            let up_bytes = vec![0u8; hidden * bn * 2];
+            sidecar_entries.push((format!("blk.{blk_idx}.bonsai_highway.down"), "BF16".into(), vec![bn, hidden], down_bytes));
+            sidecar_entries.push((format!("blk.{blk_idx}.bonsai_highway.up"), "BF16".into(), vec![hidden, bn], up_bytes));
+        }
+        let sc_path = dest.join(sc_name);
+        let raw_entries: Vec<super::bonsai::RawStEntry<'_>> = sidecar_entries
+            .iter()
+            .map(|(n, dt, sh, b)| super::bonsai::RawStEntry {
+                name: n.as_str(),
+                dtype: dt.as_str(),
+                shape: sh.clone(),
+                bytes: b.as_slice(),
+            })
+            .collect();
+        let sc_bytes = super::bonsai::write_safetensors_raw(&sc_path, &raw_entries)?;
+        log(&format!("[Bonsai] sidecar {} ({:.2} MB, {} 엔트리)", sc_path.display(), sc_bytes as f64 / (1u64 << 20) as f64, sidecar_entries.len()));
+        built.push(Built { path: sc_path, bytes: sc_bytes, by_type: vec![("BonsaiSidecar".into(), sc_bytes)] });
+    }
     if out_dir.is_none() {
-        record["pyramid"] = json!({
+        let mut pyr_obj = json!({
             "plan": plan.name,
             "file": text_file,
             "mmproj": mmproj_name,
@@ -934,6 +1238,10 @@ pub fn build(model_dir: &Path, model: &str, plan: &Plan, corpus: &[String], imat
             "recipe": RECIPE,
             "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         });
+        if let Some(sc_name) = sidecar_name {
+            pyr_obj["sidecar"] = json!(sc_name);
+        }
+        record["pyramid"] = pyr_obj;
         std::fs::write(model_dir.join("active.json"), serde_json::to_string_pretty(&record)?)?;
     }
     Ok(built)
@@ -1048,7 +1356,15 @@ pub fn default_plan(model: &str) -> &'static str {
 pub fn current(model_dir: &Path, plan: &str) -> bool {
     let Ok(record) = read_record(model_dir) else { return false };
     let p = &record["pyramid"];
-    p["plan"].as_str() == Some(plan) && p["recipe"].as_u64() == Some(RECIPE as u64) && p["file"].as_str().is_some_and(|f| model_dir.join(f).exists())
+    let sidecar_ok = if is_bonsai_plan(plan) {
+        p["sidecar"].as_str().is_some_and(|s| model_dir.join(s).exists())
+    } else {
+        true
+    };
+    p["plan"].as_str() == Some(plan)
+        && p["recipe"].as_u64() == Some(RECIPE as u64)
+        && p["file"].as_str().is_some_and(|f| model_dir.join(f).exists())
+        && sidecar_ok
 }
 
 /// 사용할 때 양자화: 이 장치가 피라미드 파일을 쓰는데(`wanted`) 기본 배분 · 레시피의 파일이 없으면 만듭니다 (CPU).
@@ -1087,7 +1403,7 @@ pub fn remove(model_dir: &Path) -> Result<()> {
     if let Some(p) = record.get("pyramid").cloned() {
         // 원래 파일(q8 · 비전을 그대로 둔 mmproj)은 지우지 않습니다.
         let originals: Vec<&str> = ["file", "mmproj"].iter().filter_map(|k| record[*k].as_str()).collect();
-        for key in ["file", "mmproj"] {
+        for key in ["file", "mmproj", "sidecar"] {
             if let Some(f) = p[key].as_str().filter(|f| !originals.contains(f)) {
                 let path = model_dir.join(f);
                 if path.exists() {
@@ -1242,13 +1558,46 @@ mod tests {
         assert_eq!(gocr_text_f32_all("blk.4.ffn_down.weight"), Some(GgmlDType::F32));
         assert_eq!(gocr_text_f32_all("output.weight"), Some(GgmlDType::F32));
         assert_eq!(gocr_text_f32_all("blk.4.ffn_norm.weight"), None, "정규화는 이미 F32");
-        for name in ["q8", "vision", "vision-bf16gate", "vision-q8", "vision-q6", "vision+head", "vision-q8+head", "vision-q6+head", "head", "measured", "measured-fullhead", "spec", "f32", "f32+vision", "f32+vision-q8", "f32+vision-q6"] {
+        for name in ["q8", "vision", "vision-bf16gate", "vision-q8", "vision-q6", "vision+head", "vision-q8+head", "vision-q6+head", "bonsai+head", "bonsai-text+head", "head", "measured", "measured-fullhead", "spec", "f32", "f32+vision", "f32+vision-q8", "f32+vision-q6"] {
             assert_eq!(gocr_plan(name).map(|p| p.name), Some(name));
         }
         assert!(gocr_plan("gocr-measured").is_none(), "q8 파일에서 다시 양자화하던 옛 배분 이름은 없음");
-        for name in ["q8", "zoro-spec"] {
+        for name in ["q8", "zoro-spec", "zoro-balanced", "zoro-q6", "zoro-q6-edge6", "zoro-safe", "zoro-hybrid-q6", "zoro-hybrid-safe", "zoro-bonsai", "zoro-bonsai-safe", "zoro-bonsai-hybrid"] {
             assert_eq!(zoro_plan(name).map(|p| p.name), Some(name));
         }
+        let zb = zoro_plan("zoro-bonsai").unwrap();
+        assert!(is_bonsai_plan("zoro-bonsai"));
+        assert_eq!(bonsai_rescue_rank(&zb, "blk.10.ffn_gate.weight"), Some(8));
+        assert_eq!(bonsai_rescue_rank(&zb, "blk.11.attn_q.weight"), None);
+        assert_eq!(bonsai_rescue_rank(&zb, "blk.2.ffn_gate.weight"), None);
+        assert_eq!(bonsai_highways(&zb).len(), 7);
+        let zh = zoro_plan("zoro-bonsai-hybrid").unwrap();
+        assert!(is_bonsai_plan("zoro-bonsai-hybrid"));
+        assert_eq!(bonsai_rescue_rank(&zh, "blk.10.ffn_gate.weight"), Some(16));
+        assert_eq!(bonsai_rescue_rank(&zh, "blk.10.ffn_down.weight"), None, "residual down protected in hybrid");
+        assert_eq!(bonsai_rescue_rank(&zh, "blk.11.ffn_gate.weight"), None, "full attn block 11 protected in hybrid");
+        assert_eq!(bonsai_rescue_rank(&zh, "blk.4.ffn_gate.weight"), None, "6+6 edge protected in hybrid");
+        assert_eq!(bonsai_highways(&zh).len(), 7);
+        let gb = gocr_plan("bonsai+head").unwrap();
+        assert_eq!(bonsai_rescue_rank(&gb, "blk.5.ffn_gate_up.weight"), Some(8));
+        assert_eq!(bonsai_rescue_rank(&gb, "model.visual.blocks.5.mlp.gate_proj.weight"), Some(8));
+        assert_eq!(bonsai_rescue_rank(&gb, "model.visual.blocks.18.mlp.gate_proj.weight"), None);
+        assert_eq!(bonsai_highways(&gb).len(), 5);
+        let gt = gocr_plan("bonsai-text+head").unwrap();
+        assert!(is_bonsai_plan("bonsai-text+head"));
+        assert_eq!(bonsai_rescue_rank(&gt, "blk.5.ffn_gate_up.weight"), Some(12));
+        assert_eq!(bonsai_rescue_rank(&gt, "model.visual.blocks.5.mlp.gate_proj.weight"), None);
+        assert_eq!(bonsai_highways(&gt).len(), 5);
+        assert_eq!(zoro_safe_text("blk.5.ffn_gate.weight"), Some(Q8_0), "zoro-safe edge 0..6");
+        assert_eq!(zoro_safe_text("blk.26.ffn_gate.weight"), Some(Q8_0), "zoro-safe edge 26..32");
+        assert_eq!(zoro_safe_text("blk.10.ffn_gate.weight"), Some(Q6K));
+        assert_eq!(zoro_safe_text("blk.10.ffn_down.weight"), Some(Q8_0), "residual down protected");
+        assert_eq!(zoro_safe_text("blk.10.attn_qkv.weight"), Some(Q8_0));
+        assert_eq!(zoro_hybrid_q6_text("blk.11.ffn_gate.weight"), Some(Q8_0), "full attn block 11 protected");
+        assert_eq!(zoro_hybrid_q6_text("blk.10.ffn_down.weight"), Some(Q6K), "deltanet block 10 FFN Q6K");
+        assert_eq!(zoro_hybrid_safe_text("blk.10.ffn_down.weight"), Some(Q8_0), "deltanet block 10 ffn_down Q8_0");
+        assert_eq!(zoro_hybrid_safe_text("blk.10.ffn_up.weight"), Some(Q6K));
+        assert_eq!(zoro_q6_edge6_text("blk.27.ffn_down.weight"), Some(Q8_0));
         for name in ["zoro-spec+head", "q8-head"] {
             assert!(zoro_plan(name).is_none(), "zoro 출력 투영은 파일을 만들지 않고 실행할 때 행 보기로 자름 ({name})");
         }

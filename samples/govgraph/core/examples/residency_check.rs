@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use zorogravity_core::ai::accel;
-use zorogravity_core::ai::gguf_model::load_active;
-use zorogravity_core::ai::model_store::model_dir;
+use zorogravity_core::ai::gguf_model::load_active_on;
+use zorogravity_core::ai::model_store::{model_dir, models_dir};
 use zorogravity_core::ai::residency::{Budget, Group, ModelId, ModelSpec, Phase, Residency};
 use zorogravity_core::ai::weights::WeightFile;
 
@@ -27,19 +27,27 @@ fn mb(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 20) as f64
 }
 
-fn spec(model: &str, id: ModelId) -> Result<ModelSpec> {
-    let active = load_active(&model_dir(model))?;
-    let spec = ModelSpec::new(id, Arc::new(WeightFile::open(&active.path)?));
-    Ok(match active.open_mmproj()? {
-        Some(mmproj) => spec.with_mmproj(mmproj),
-        None => spec,
-    })
+fn spec(model: &str, id: ModelId, device: &candle_core::Device) -> Result<ModelSpec> {
+    let resolved = if !model_dir(model).join("active.json").exists() && model == "GravityOCR-KO" {
+        models_dir().join("gocr")
+    } else {
+        model_dir(model)
+    };
+    let active = load_active_on(&resolved, device)?;
+    let mut spec = ModelSpec::new(id, Arc::new(WeightFile::open(&active.path)?));
+    if let Some(mmproj) = active.open_mmproj()? {
+        spec = spec.with_mmproj(mmproj);
+    }
+    if let Some(sidecar) = active.open_sidecar()? {
+        spec = spec.with_sidecar(sidecar);
+    }
+    Ok(spec)
 }
 
 fn main() -> Result<()> {
     let device = accel::select_device()?;
-    let zoro = spec("zoro", ModelId::Zoro)?;
-    let gocr = spec("GravityOCR-KO", ModelId::Gocr)?;
+    let zoro = spec("zoro", ModelId::Zoro, &device)?;
+    let gocr = spec("GravityOCR-KO", ModelId::Gocr, &device)?;
     let zoro_blocks = zoro.file.meta_usize("zoro.block_count")? as usize;
     let gocr_blocks = gocr.file.meta_usize("gocr.block_count")? as usize;
 

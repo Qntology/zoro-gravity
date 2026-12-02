@@ -1,0 +1,1292 @@
+//! Ternary Bonsai calibration & verification driver (`bonsai_calib`).
+//!
+//! Subcommands:
+//!   bonsai_calib pyramid <model_dir> <model_canon> <plan_name> [--imatrix <path>] [--out <dir>] [--corpus-dir <dir>]
+//!   bonsai_calib zoro-boundary <model_dir> <dump_dir_or_file> <out_st> [--q8] [--add-masks] [--max-prompts N] [--boundaries 7,11,15,19,23,27,31] [--capture-inputs <inputs_st>]
+//!   bonsai_calib zoro-pointer-hidden <model_dir> <pointer_jsonl> <out_st> [--q8] [--max-prompts N]
+//!   bonsai_calib gocr-boundary <model_dir> <crops_dir> <out_st> [--q8] [--ref-tokens <ref_json>] [--limit N] [--boundaries 3,7,11,14,15] [--ko-focal] [--capture-inputs <inputs_st>]
+//!   bonsai_calib zoro-verify <model_dir> <out_json> [--q8] [--ref-json <q8_ref.json>] [--texts-dir <dir>]
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use candle_core::{DType, Device, Tensor};
+use half::f16;
+use serde_json::{json, Value};
+use zorogravity_core::ai::accel;
+use zorogravity_core::ai::bonsai::{write_safetensors_raw, RawStEntry};
+use zorogravity_core::ai::gguf_model::load_active;
+use zorogravity_core::ai::gocr::image::prepare as gocr_prepare;
+use zorogravity_core::ai::gocr::{open_variant, GocrInput, Strategy, Variant};
+use zorogravity_core::ai::head;
+use zorogravity_core::ai::jev_head::JevHead;
+use zorogravity_core::ai::pointer::{Backbone, PointerPrompt};
+use zorogravity_core::ai::pyramid::{
+    build, corpus, domain_corpus, gocr_plan, load_imatrix, zoro_plan, PYRAMID_ENV,
+};
+use zorogravity_core::ai::residency::{
+    calib_inputs, Budget, Group, Loaded, ModelId, ModelSpec, Phase, Residency,
+};
+use zorogravity_core::ai::speculative::BlockDiffusion;
+use zorogravity_core::ai::tokenizer::token_covering;
+use zorogravity_core::ai::weights::WeightFile;
+use zorogravity_core::ai::zoro::model::{StreamMode, PREPARE as ZORO_PREPARE};
+use zorogravity_core::ai::zoro::ZoroBackbone;
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn positional_args(args: &[String]) -> Vec<String> {
+    let mut skip = HashSet::new();
+    for (i, a) in args.iter().enumerate() {
+        if matches!(
+            a.as_str(),
+            "--imatrix"
+                | "--out"
+                | "--corpus-dir"
+                | "--max-prompts"
+                | "--boundaries"
+                | "--capture-inputs"
+                | "--ref-tokens"
+                | "--limit"
+                | "--ref-json"
+                | "--texts-dir"
+        ) {
+            skip.insert(i + 1);
+        }
+    }
+    args.iter()
+        .enumerate()
+        .filter(|(i, a)| !a.starts_with("--") && !skip.contains(i))
+        .map(|(_, a)| a.clone())
+        .collect()
+}
+
+fn parse_boundaries(s: Option<&str>, default: &[usize]) -> Result<Vec<usize>> {
+    match s {
+        Some(v) => v
+            .split(',')
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| x.trim().parse::<usize>().map_err(Into::into))
+            .collect(),
+        None => Ok(default.to_vec()),
+    }
+}
+
+fn f32_slice_to_f16_le(xs: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 2);
+    for &v in xs {
+        out.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+    }
+    out
+}
+
+fn f32_slice_to_le(xs: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 4);
+    for &v in xs {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn u32_slice_to_le(xs: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 4);
+    for &v in xs {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn i32_slice_to_le(xs: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 4);
+    for &v in xs {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn save_captured_inputs(
+    path: &Path,
+    captured: HashMap<String, (usize, usize, Vec<u16>)>,
+) -> Result<()> {
+    let mut items: Vec<(String, usize, usize, Vec<u8>)> = Vec::with_capacity(captured.len());
+    for (name, (rows, cols, bits)) in captured {
+        let mut bytes = Vec::with_capacity(bits.len() * 2);
+        for b in bits {
+            bytes.extend_from_slice(&b.to_le_bytes());
+        }
+        items.push((format!("{name}.in"), rows, cols, bytes));
+    }
+    let entries: Vec<RawStEntry<'_>> = items
+        .iter()
+        .map(|(n, rows, cols, b)| RawStEntry {
+            name: n.as_str(),
+            dtype: "F16",
+            shape: vec![*rows, *cols],
+            bytes: b.as_slice(),
+        })
+        .collect();
+    let written = write_safetensors_raw(path, &entries)?;
+    println!(
+        "[calib_inputs] {} tensors ({:.2} MB) -> {}",
+        entries.len(),
+        written as f64 / 1048576.0,
+        path.display()
+    );
+    Ok(())
+}
+
+fn extract_top32_and_prob(
+    loaded_out: &Loaded,
+    weight_name: &str,
+    h_normed_cpu: &Tensor,
+    device: &Device,
+) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>)> {
+    let total = h_normed_cpu.dim(0)?;
+    let mut ids_out = Vec::with_capacity(total * 32);
+    let mut vals_out = Vec::with_capacity(total * 32);
+    let mut prob_out = Vec::with_capacity(total);
+    let chunk = 16usize;
+    let mut offset = 0usize;
+    while offset < total {
+        let take = (total - offset).min(chunk);
+        let h_slice = h_normed_cpu.narrow(0, offset, take)?.to_device(device)?;
+        let rows = head::logits(loaded_out, weight_name, None, &h_slice)?;
+        for r in rows {
+            let max_v = r.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum_exp: f64 = r.iter().map(|&v| ((v - max_v) as f64).exp()).sum();
+            prob_out.push((1.0 / sum_exp.max(1e-30)) as f32);
+            let mut indexed: Vec<(u32, f32)> =
+                r.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+            let k = 32usize.min(indexed.len());
+            if k > 0 {
+                indexed.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+                let top = &mut indexed[..k];
+                top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                for &(id, val) in top.iter() {
+                    ids_out.push(id);
+                    vals_out.push(val);
+                }
+            }
+            for _ in k..32 {
+                ids_out.push(0);
+                vals_out.push(f32::NEG_INFINITY);
+            }
+        }
+        offset += take;
+    }
+    Ok((ids_out, vals_out, prob_out))
+}
+
+/// Deterministic subset selection per sequence to bound boundary trace tensor size
+/// while keeping every high-weight token and tail context identical between teacher and student.
+fn select_zoro_rows(len: usize, weights: &[f32], max_keep: usize) -> Vec<usize> {
+    if len <= max_keep {
+        return (0..len).collect();
+    }
+    let mut picked = vec![false; len];
+    for (i, &w) in weights.iter().enumerate() {
+        if w > 1.05 {
+            picked[i] = true;
+        }
+    }
+    let tail_start = len.saturating_sub(16);
+    for p in picked.iter_mut().take(len).skip(tail_start) {
+        *p = true;
+    }
+    let mut count = picked.iter().filter(|&&x| x).count();
+    let rem_budget = max_keep.saturating_sub(count);
+    if rem_budget > 0 {
+        for slot in 0..rem_budget {
+            let idx = (slot * len) / rem_budget;
+            if !picked[idx] {
+                picked[idx] = true;
+                count += 1;
+                if count >= max_keep {
+                    break;
+                }
+            }
+        }
+    }
+    (0..len).filter(|&i| picked[i]).collect()
+}
+
+fn canonical_model(raw: &str) -> &str {
+    match raw {
+        "Zoro-1" | "zoro-1" | "Zoro" | "zoro" => "zoro",
+        "gocr" => "GravityOCR-KO",
+        other => other,
+    }
+}
+
+fn cmd_pyramid(pos: &[String], all: &[String]) -> Result<()> {
+    if pos.len() < 4 {
+        bail!("usage: bonsai_calib pyramid <model_dir> <model_canon> <plan_name> [--imatrix <p>] [--out <d>] [--corpus-dir <d>]");
+    }
+    let model_dir = Path::new(&pos[1]);
+    let canon = canonical_model(&pos[2]);
+    let plan_name = &pos[3];
+    let plan = if canon == "zoro" {
+        zoro_plan(plan_name)
+    } else {
+        gocr_plan(plan_name)
+    }
+    .with_context(|| format!("unknown plan {plan_name} for {canon}"))?;
+    let imatrix = flag_value(all, "--imatrix")
+        .map(|p| Ok::<_, anyhow::Error>(Arc::new(load_imatrix(Path::new(&p))?)))
+        .transpose()?;
+    let out_dir = flag_value(all, "--out").map(PathBuf::from);
+    let corp = if let Some(cdir) = flag_value(all, "--corpus-dir") {
+        let mut jsons = Vec::new();
+        for entry in fs::read_dir(&cdir)?.flatten() {
+            if entry.path().extension().is_some_and(|e| e == "json") {
+                jsons.push(fs::read_to_string(entry.path())?);
+            }
+        }
+        let refs: Vec<&str> = jsons.iter().map(String::as_str).collect();
+        domain_corpus(&refs)
+    } else {
+        corpus(true)
+    };
+    let built = build(
+        model_dir,
+        canon,
+        &plan,
+        &corp,
+        imatrix,
+        out_dir.as_deref(),
+        &mut |msg| println!("{msg}"),
+    )?;
+    for b in built {
+        println!(
+            "  built {} ({:.2} MB)",
+            b.path.display(),
+            b.bytes as f64 / 1048576.0
+        );
+    }
+    Ok(())
+}
+
+fn read_jsonl_values(path: &Path) -> Result<Vec<Value>> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(Into::into))
+        .collect()
+}
+
+type ZoroSeq = (Vec<u32>, Vec<f32>, Option<(usize, Vec<usize>)>);
+
+fn collect_zoro_sequences(
+    source: &Path,
+    bb: &ZoroBackbone,
+    mask_id: Option<u32>,
+    max_prompts: Option<usize>,
+) -> Result<Vec<ZoroSeq>> {
+    let mut seqs: Vec<ZoroSeq> = Vec::new();
+    let ptr_file = if source.is_dir() {
+        Some(source.join("pointer.jsonl"))
+    } else if source
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().contains("pointer"))
+    {
+        Some(source.to_path_buf())
+    } else {
+        None
+    };
+    let wrt_file = if source.is_dir() {
+        Some(source.join("writer.jsonl"))
+    } else if source
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().contains("writer"))
+    {
+        Some(source.to_path_buf())
+    } else {
+        None
+    };
+
+    if let Some(pf) = ptr_file.filter(|p| p.exists()) {
+        let mut seen = HashSet::new();
+        for v in read_jsonl_values(&pf)? {
+            let text = v["text"].as_str().unwrap_or("");
+            if text.is_empty() || !seen.insert(text.to_string()) {
+                continue;
+            }
+            let qb = v["query_byte"].as_u64().unwrap_or(0) as usize;
+            let ob: Vec<usize> = v["option_bytes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_u64().map(|u| u as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let enc = bb.tokenizer().encode(text)?;
+            let mut ids = enc.ids;
+            if ids.len() > 1024 {
+                ids.truncate(1024);
+            }
+            let mut w = vec![1.0f32; ids.len()];
+            let mut ptr_meta = None;
+            if let Some(qi) = token_covering(&enc.offsets, qb).filter(|&i| i < w.len()) {
+                w[qi] = 3.0;
+                let mut opts_tok = Vec::with_capacity(ob.len());
+                for o in ob {
+                    if let Some(oi) = token_covering(&enc.offsets, o).filter(|&i| i < w.len()) {
+                        w[oi] = w[oi].max(2.5);
+                        opts_tok.push(oi);
+                    }
+                }
+                if !opts_tok.is_empty() {
+                    ptr_meta = Some((qi, opts_tok));
+                }
+            }
+            seqs.push((ids, w, ptr_meta));
+        }
+    }
+
+    if let Some(wf) = wrt_file.filter(|p| p.exists()) {
+        let mut seen = HashSet::new();
+        let all_rows = read_jsonl_values(&wf)?;
+        let has_q8 = all_rows.iter().any(|v| v["quant"].as_str() == Some("q8"));
+        for v in all_rows {
+            if has_q8 && v["quant"].as_str() != Some("q8") {
+                continue;
+            }
+            let key = format!(
+                "{}|{}",
+                v["system"].as_str().unwrap_or(""),
+                v["user"].as_str().unwrap_or("")
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            let mut ids: Vec<u32> = v["prompt_ids"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_u64().map(|u| u as u32))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let tok: Vec<u32> = v["tokens"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_u64().map(|u| u as u32))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.is_empty() {
+                let prompt = format!(
+                    "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+                    v["system"].as_str().unwrap_or(""),
+                    v["user"].as_str().unwrap_or("")
+                );
+                ids = bb.tokenizer().encode(&prompt)?.ids;
+            }
+            let prompt_len = ids.len();
+            let mut full_ids = ids.clone();
+            full_ids.extend_from_slice(&tok);
+            if full_ids.len() > 1024 {
+                full_ids.truncate(1024);
+            }
+            let mut w = vec![1.0f32; full_ids.len()];
+            for wi in w.iter_mut().skip(prompt_len) {
+                *wi = 1.5;
+            }
+            seqs.push((full_ids, w, None));
+
+            if let Some(mid) = mask_id {
+                let half_tok = tok.len() / 2;
+                let mut m_ids = ids;
+                m_ids.extend_from_slice(&tok[..half_tok]);
+                let m_start = m_ids.len();
+                m_ids.extend(std::iter::repeat_n(mid, 4));
+                if m_ids.len() <= 1024 {
+                    let mut mw = vec![1.0f32; m_ids.len()];
+                    for wi in mw.iter_mut().skip(m_start) {
+                        *wi = 2.5;
+                    }
+                    seqs.push((m_ids, mw, None));
+                }
+            }
+        }
+    }
+
+    if seqs.is_empty() && source.is_dir() {
+        let mut md_files: Vec<PathBuf> = fs::read_dir(source)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "md" || e == "txt"))
+            .collect();
+        md_files.sort();
+        for p in md_files.into_iter().take(16) {
+            let text = fs::read_to_string(&p)?;
+            let ids = bb.tokenizer().encode(&text)?.ids;
+            for chunk in ids.chunks(192).filter(|c| c.len() >= 64).take(3) {
+                let w = vec![1.0f32; chunk.len()];
+                seqs.push((chunk.to_vec(), w, None));
+            }
+        }
+    }
+
+    if let Some(lim) = max_prompts {
+        seqs.truncate(lim);
+    }
+    if seqs.is_empty() {
+        bail!("no calibration sequences found in {}", source.display());
+    }
+    Ok(seqs)
+}
+
+fn cmd_zoro_boundary(pos: &[String], all: &[String]) -> Result<()> {
+    if pos.len() < 4 {
+        bail!("usage: bonsai_calib zoro-boundary <model_dir> <dump_dir> <out_st> [--q8] [--add-masks] [--max-prompts N] [--boundaries ...] [--capture-inputs <p>]");
+    }
+    let model_dir = Path::new(&pos[1]);
+    let source = Path::new(&pos[2]);
+    let out_st = Path::new(&pos[3]);
+    let q8_only = has_flag(all, "--q8");
+    let add_masks = has_flag(all, "--add-masks");
+    let max_prompts = flag_value(all, "--max-prompts").and_then(|v| v.parse::<usize>().ok());
+    let boundaries = parse_boundaries(
+        flag_value(all, "--boundaries").as_deref(),
+        &[7, 11, 15, 19, 23, 27, 31],
+    )?;
+    let capture_path = flag_value(all, "--capture-inputs").map(PathBuf::from);
+
+    std::env::set_var(PYRAMID_ENV, if q8_only { "0" } else { "1" });
+    let device = accel::select_device()?;
+    let residency = Residency::shared(device.clone(), Budget::auto(&device));
+    let mask_id = if add_masks {
+        Some(
+            BlockDiffusion::from_dir(model_dir)?
+                .map_or(248_077, |b| b.mask_id),
+        )
+    } else {
+        None
+    };
+
+    let t0 = Instant::now();
+    let (rms_eps, mut by_boundary, final_rows, weights_flat, ptr_rows_vec) = {
+        let bb = ZoroBackbone::open_variant(model_dir, residency.clone(), StreamMode::Auto, q8_only)?;
+        let seqs = collect_zoro_sequences(source, &bb, mask_id, max_prompts)?;
+        println!(
+            "[zoro-boundary] quant={} device={} seqs={} boundaries={:?}",
+            bb.quant(),
+            accel::backend_name(&device),
+            seqs.len(),
+            boundaries
+        );
+        if capture_path.is_some() {
+            calib_inputs::start(&["blk."], 128);
+        }
+        let mut by_boundary: HashMap<usize, Vec<Tensor>> = boundaries
+            .iter()
+            .map(|&b| (b, Vec::with_capacity(seqs.len())))
+            .collect();
+        let mut finals = Vec::with_capacity(seqs.len());
+        let mut all_w = Vec::new();
+        let mut ptr_rows_vec: Vec<(i32, Vec<i32>)> = Vec::new();
+        let mut row_offset = 0usize;
+        for (idx, (ids, w, ptr_meta)) in seqs.iter().enumerate() {
+            let (map, fin) = bb.model().forward_trace_boundaries(ids, &boundaries)?;
+            let keep = select_zoro_rows(ids.len(), w, 64);
+            let keep_u32: Vec<u32> = keep.iter().map(|&i| i as u32).collect();
+            let keep_t = Tensor::new(keep_u32.as_slice(), &Device::Cpu)?;
+            for &b in &boundaries {
+                let bt = map
+                    .get(&b)
+                    .with_context(|| format!("missing boundary layer {b}"))?
+                    .index_select(&keep_t, 0)?;
+                by_boundary.get_mut(&b).unwrap().push(bt);
+            }
+            finals.push(fin.index_select(&keep_t, 0)?);
+            if let Some((qi, ref opts)) = ptr_meta {
+                if let Ok(q_pos) = keep.binary_search(qi) {
+                    let o_pos: Vec<i32> = opts
+                        .iter()
+                        .filter_map(|oi| keep.binary_search(oi).ok().map(|p| (row_offset + p) as i32))
+                        .collect();
+                    if o_pos.len() == opts.len() {
+                        ptr_rows_vec.push(((row_offset + q_pos) as i32, o_pos));
+                    }
+                }
+            }
+            row_offset += keep.len();
+            for &ki in &keep {
+                all_w.push(w[ki]);
+            }
+            if (idx + 1) % 20 == 0 || idx + 1 == seqs.len() {
+                println!("  traced {}/{} seqs ({:.1}s)", idx + 1, seqs.len(), t0.elapsed().as_secs_f64());
+            }
+        }
+        if let Some(ref cp) = capture_path {
+            let cap = calib_inputs::stop();
+            save_captured_inputs(cp, cap)?;
+        }
+        let rms_eps = bb.model().config().rms_eps;
+        (rms_eps, by_boundary, finals, all_w, ptr_rows_vec)
+    };
+    residency.lock().unwrap().release_all()?;
+
+    let final_cat = Tensor::cat(&final_rows, 0)?.to_dtype(DType::F32)?;
+    let (s_rows, d_hidden) = final_cat.dims2()?;
+    let final_f32 = final_cat.flatten_all()?.to_vec1::<f32>()?;
+
+    let mut owned_tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for &b in &boundaries {
+        let chunks = by_boundary.remove(&b).unwrap_or_default();
+        let cat = Tensor::cat(&chunks, 0)?.to_dtype(DType::F32)?;
+        let (r, c) = cat.dims2()?;
+        let vals = cat.flatten_all()?.to_vec1::<f32>()?;
+        owned_tensors.push((
+            format!("blk.{b}.out"),
+            "F16",
+            vec![r, c],
+            f32_slice_to_f16_le(&vals),
+        ));
+    }
+    owned_tensors.push((
+        "final_hidden".to_string(),
+        "F16",
+        vec![s_rows, d_hidden],
+        f32_slice_to_f16_le(&final_f32),
+    ));
+    owned_tensors.push((
+        "tok_weight".to_string(),
+        "F32",
+        vec![weights_flat.len()],
+        f32_slice_to_le(&weights_flat),
+    ));
+    if !ptr_rows_vec.is_empty() {
+        let max_o = ptr_rows_vec.iter().map(|(_, o)| o.len()).max().unwrap_or(0);
+        let cols = 1 + max_o;
+        let mut flat = vec![-1i32; ptr_rows_vec.len() * cols];
+        for (pi, (qr, orows)) in ptr_rows_vec.iter().enumerate() {
+            flat[pi * cols] = *qr;
+            for (oi, &orow) in orows.iter().enumerate() {
+                flat[pi * cols + 1 + oi] = orow;
+            }
+        }
+        owned_tensors.push((
+            "ptr_rows".to_string(),
+            "I32",
+            vec![ptr_rows_vec.len(), cols],
+            i32_slice_to_le(&flat),
+        ));
+    }
+
+    if q8_only {
+        let active = load_active(model_dir)?;
+        let wf = Arc::new(WeightFile::open(&active.path)?);
+        let spec = ModelSpec::new(ModelId::Zoro, wf).with_prepare(ZORO_PREPARE);
+        let output_norm_eff = {
+            let mut r = residency.lock().unwrap();
+            let phase_out = Phase::new("output", [Group::Output]);
+            let loaded = r.enter(&spec, &phase_out)?;
+            let w = loaded[0]
+                .dense("output_norm.weight")?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .to_vec1::<f32>()?;
+            drop(loaded);
+            r.release_all()?;
+            w
+        };
+        let (top32_ids, top32_vals, _probs) = {
+            let mut r = residency.lock().unwrap();
+            let phase_emb = Phase::new("embed", [Group::Embedding]);
+            let loaded = r.enter(&spec, &phase_emb)?;
+            let out = extract_top32_and_prob(&loaded[0], "token_embd.weight", &final_cat, &device)?;
+            drop(loaded);
+            r.release_all()?;
+            out
+        };
+        owned_tensors.push((
+            "output_norm_eff".to_string(),
+            "F32",
+            vec![output_norm_eff.len()],
+            f32_slice_to_le(&output_norm_eff),
+        ));
+        owned_tensors.push((
+            "rms_eps".to_string(),
+            "F32",
+            vec![1],
+            f32_slice_to_le(&[rms_eps]),
+        ));
+        owned_tensors.push((
+            "top32_ids".to_string(),
+            "U32",
+            vec![s_rows, 32],
+            u32_slice_to_le(&top32_ids),
+        ));
+        owned_tensors.push((
+            "top32_vals".to_string(),
+            "F32",
+            vec![s_rows, 32],
+            f32_slice_to_le(&top32_vals),
+        ));
+    }
+
+    let entries: Vec<RawStEntry<'_>> = owned_tensors
+        .iter()
+        .map(|(n, dt, sh, b)| RawStEntry {
+            name: n.as_str(),
+            dtype: dt,
+            shape: sh.clone(),
+            bytes: b.as_slice(),
+        })
+        .collect();
+    let written = write_safetensors_raw(out_st, &entries)?;
+    println!(
+        "[zoro-boundary] saved {} rows x {} ({:.2} MB, {:.1}s) -> {}",
+        s_rows,
+        d_hidden,
+        written as f64 / 1048576.0,
+        t0.elapsed().as_secs_f64(),
+        out_st.display()
+    );
+    accel::finish_process(&device, 0);
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+fn cmd_zoro_pointer_hidden(pos: &[String], all: &[String]) -> Result<()> {
+    if pos.len() < 4 {
+        bail!("usage: bonsai_calib zoro-pointer-hidden <model_dir> <pointer_jsonl> <out_st> [--q8] [--max-prompts N]");
+    }
+    let model_dir = Path::new(&pos[1]);
+    let ptr_path = Path::new(&pos[2]);
+    let out_st = Path::new(&pos[3]);
+    let q8_only = has_flag(all, "--q8");
+    let max_prompts = flag_value(all, "--max-prompts").and_then(|v| v.parse::<usize>().ok());
+
+    std::env::set_var(PYRAMID_ENV, if q8_only { "0" } else { "1" });
+    let device = accel::select_device()?;
+    let residency = Residency::shared(device.clone(), Budget::auto(&device));
+    let bb = ZoroBackbone::open_variant(model_dir, residency.clone(), StreamMode::Auto, q8_only)?;
+    let jev = JevHead::from_safetensors(&model_dir.join("jev_head.safetensors"))?;
+
+    let mut seen = HashSet::new();
+    let mut prompts: Vec<PointerPrompt> = read_jsonl_values(ptr_path)?
+        .into_iter()
+        .filter(|v| seen.insert(v["text"].as_str().unwrap_or("").to_string()))
+        .map(|v| PointerPrompt {
+            text: v["text"].as_str().unwrap().to_string(),
+            query_byte: v["query_byte"].as_u64().unwrap() as usize,
+            option_bytes: v["option_bytes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b.as_u64().unwrap() as usize)
+                .collect(),
+        })
+        .collect();
+    if let Some(lim) = max_prompts {
+        prompts.truncate(lim);
+    }
+    if prompts.is_empty() {
+        bail!("no prompts in {}", ptr_path.display());
+    }
+
+    let p_count = prompts.len();
+    let mut max_o = 0usize;
+    let mut hidden_d = 0usize;
+    let mut encoded = Vec::with_capacity(p_count);
+    let mut logits_rows = Vec::with_capacity(p_count);
+    let scale = jev.scale() as f32;
+    for p in &prompts {
+        let h = bb.encode(p)?;
+        hidden_d = h.query.len();
+        let n_opts = h.options.len() / hidden_d.max(1);
+        max_o = max_o.max(n_opts);
+        let lg: Vec<f32> = jev
+            .scores(&h.query, &h.options)?
+            .into_iter()
+            .map(|s| s * scale)
+            .collect();
+        logits_rows.push(lg);
+        encoded.push(h);
+    }
+    residency.lock().unwrap().release_all()?;
+
+    let mut q_flat = Vec::with_capacity(p_count * hidden_d);
+    let mut o_flat = vec![0.0f32; p_count * max_o * hidden_d];
+    let mut mask_flat = vec![0u8; p_count * max_o];
+    let mut lg_flat = vec![0.0f32; p_count * max_o];
+    for (pi, (h, lg)) in encoded.iter().zip(logits_rows.iter()).enumerate() {
+        q_flat.extend_from_slice(&h.query);
+        let n_opts = h.options.len() / hidden_d;
+        for oi in 0..n_opts {
+            mask_flat[pi * max_o + oi] = 1;
+            lg_flat[pi * max_o + oi] = lg[oi];
+            let src_start = oi * hidden_d;
+            let dst = (pi * max_o + oi) * hidden_d;
+            o_flat[dst..dst + hidden_d].copy_from_slice(&h.options[src_start..src_start + hidden_d]);
+        }
+    }
+
+    let q_b = f32_slice_to_le(&q_flat);
+    let o_b = f32_slice_to_le(&o_flat);
+    let l_b = f32_slice_to_le(&lg_flat);
+    let written = write_safetensors_raw(
+        out_st,
+        &[
+            RawStEntry {
+                name: "query",
+                dtype: "F32",
+                shape: vec![p_count, hidden_d],
+                bytes: &q_b,
+            },
+            RawStEntry {
+                name: "options",
+                dtype: "F32",
+                shape: vec![p_count, max_o, hidden_d],
+                bytes: &o_b,
+            },
+            RawStEntry {
+                name: "opt_mask",
+                dtype: "U8",
+                shape: vec![p_count, max_o],
+                bytes: &mask_flat,
+            },
+            RawStEntry {
+                name: "jev_logits",
+                dtype: "F32",
+                shape: vec![p_count, max_o],
+                bytes: &l_b,
+            },
+        ],
+    )?;
+    println!(
+        "[zoro-pointer-hidden] {} prompts ({} max_o, {:.2} MB) -> {}",
+        p_count,
+        max_o,
+        written as f64 / 1048576.0,
+        out_st.display()
+    );
+    accel::finish_process(&device, 0);
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+fn is_ko_focal_token(piece: &str) -> bool {
+    if piece.contains("td") || piece.contains("tr") || piece.contains("th") {
+        return true;
+    }
+    piece.chars().any(|c| {
+        matches!(c as u32, 0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F)
+            || c.is_ascii_digit()
+    })
+}
+
+fn select_gocr_rows(prefix_len: usize, pred_len: usize) -> Vec<usize> {
+    let total = prefix_len + pred_len;
+    let mut keep = Vec::new();
+    let max_prefix = 12usize.min(prefix_len);
+    if max_prefix > 0 {
+        for slot in 0..max_prefix {
+            keep.push((slot * prefix_len) / max_prefix);
+        }
+        keep.dedup();
+    }
+    for pos in prefix_len..total {
+        keep.push(pos);
+    }
+    keep
+}
+
+fn cmd_gocr_boundary(pos: &[String], all: &[String]) -> Result<()> {
+    if pos.len() < 4 {
+        bail!("usage: bonsai_calib gocr-boundary <model_dir> <crops_dir> <out_st> [--q8] [--ref-tokens <p>] [--limit N] [--boundaries ...] [--ko-focal] [--capture-inputs <p>]");
+    }
+    let model_dir = Path::new(&pos[1]);
+    let crops_dir = Path::new(&pos[2]);
+    let out_st = Path::new(&pos[3]);
+    let q8_only = has_flag(all, "--q8");
+    let ko_focal = has_flag(all, "--ko-focal");
+    let limit = flag_value(all, "--limit").and_then(|v| v.parse::<usize>().ok());
+    let boundaries = parse_boundaries(
+        flag_value(all, "--boundaries").as_deref(),
+        &[3, 7, 11, 14, 15],
+    )?;
+    let ref_path = flag_value(all, "--ref-tokens")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crops_dir.join("ref_q8.json"));
+    let capture_path = flag_value(all, "--capture-inputs").map(PathBuf::from);
+
+    let mut list: Vec<Value> = serde_json::from_str(
+        &fs::read_to_string(crops_dir.join("crops.json")).context("missing crops.json")?,
+    )?;
+    if let Some(n) = limit {
+        list.truncate(n);
+    }
+    let inputs: Vec<GocrInput> = list
+        .iter()
+        .map(|c| {
+            let img = image::open(crops_dir.join(c["image"].as_str().unwrap()))?.to_rgb8();
+            let prompt = c["prompt"].as_str().unwrap_or("Text Recognition:");
+            Ok(GocrInput::new(gocr_prepare(&img, 14, 2)?, prompt))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    std::env::set_var(PYRAMID_ENV, if q8_only { "0" } else { "1" });
+    let device = accel::select_device()?;
+    let residency = Residency::shared(device.clone(), Budget::auto(&device));
+
+    if !ref_path.exists() {
+        let q8_eng = open_variant(
+            model_dir,
+            residency.clone(),
+            1024,
+            Strategy::Autoregressive,
+            Variant::Q8,
+        )?;
+        let outs = q8_eng.recognize(&inputs)?;
+        let refs: Vec<Value> = outs
+            .iter()
+            .map(|o| json!({ "tokens": o.tokens, "text": o.text }))
+            .collect();
+        fs::write(&ref_path, serde_json::to_string(&refs)?)?;
+        println!(
+            "[gocr-boundary] generated ref tokens ({} crops) -> {}",
+            refs.len(),
+            ref_path.display()
+        );
+        drop(q8_eng);
+        residency.lock().unwrap().release_all()?;
+    }
+
+    let refs: Vec<Value> = serde_json::from_str(&fs::read_to_string(&ref_path)?)?;
+    if refs.len() < inputs.len() {
+        bail!(
+            "{} has {} entries < {} inputs",
+            ref_path.display(),
+            refs.len(),
+            inputs.len()
+        );
+    }
+
+    let t0 = Instant::now();
+    let (rms_eps, mut by_boundary, final_rows, pred_finals, weights_flat, pred_mask_flat, target_ids_flat) = {
+        let eng = open_variant(
+            model_dir,
+            residency.clone(),
+            1024,
+            Strategy::Autoregressive,
+            if q8_only { Variant::Q8 } else { Variant::Auto },
+        )?;
+        println!(
+            "[gocr-boundary] quant={} device={} crops={} boundaries={:?}",
+            eng.quant(),
+            accel::backend_name(&device),
+            inputs.len(),
+            boundaries
+        );
+        let eos = eng.decoder().eos_first();
+        if capture_path.is_some() {
+            calib_inputs::start(&["blk.", "model.visual."], 128);
+        }
+        let mut by_boundary: HashMap<usize, Vec<Tensor>> = boundaries
+            .iter()
+            .map(|&b| (b, Vec::with_capacity(inputs.len())))
+            .collect();
+        let mut finals = Vec::with_capacity(inputs.len());
+        let mut pred_finals = Vec::with_capacity(inputs.len());
+        let mut weights = Vec::new();
+        let mut is_pred = Vec::new();
+        let mut target_ids = Vec::new();
+
+        for (ci, (input, ref_row)) in inputs.iter().zip(&refs).enumerate() {
+            let mut tgt: Vec<u32> = ref_row["tokens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_u64().map(|u| u as u32))
+                .collect();
+            tgt.push(eos);
+            let (map, fin) = eng.trace_boundaries_teacher_forcing(input, &tgt, &boundaries)?;
+            let total_rows = fin.dim(0)?;
+            if total_rows < tgt.len() {
+                bail!("crop {ci}: rows {total_rows} < targets {}", tgt.len());
+            }
+            let prefix_len = total_rows - tgt.len();
+            let keep = select_gocr_rows(prefix_len, tgt.len());
+            let keep_u32: Vec<u32> = keep.iter().map(|&i| i as u32).collect();
+            let keep_t = Tensor::new(keep_u32.as_slice(), &Device::Cpu)?;
+            for &b in &boundaries {
+                let bt = map
+                    .get(&b)
+                    .with_context(|| format!("missing boundary {b}"))?
+                    .index_select(&keep_t, 0)?;
+                by_boundary.get_mut(&b).unwrap().push(bt);
+            }
+            finals.push(fin.index_select(&keep_t, 0)?);
+            pred_finals.push(fin.narrow(0, prefix_len, tgt.len())?);
+            for &row_idx in &keep {
+                if row_idx < prefix_len {
+                    weights.push(0.5);
+                    is_pred.push(0u8);
+                    target_ids.push(0u32);
+                } else {
+                    let ti = row_idx - prefix_len;
+                    let tid = tgt[ti];
+                    let w = if ko_focal {
+                        let dec = eng.decoder().tokenizer().decode(&[tid]).unwrap_or_default();
+                        if is_ko_focal_token(&dec) {
+                            2.5
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+                    weights.push(w);
+                    is_pred.push(1u8);
+                    target_ids.push(tid);
+                }
+            }
+            if (ci + 1) % 50 == 0 || ci + 1 == inputs.len() {
+                println!(
+                    "  traced {}/{} crops ({:.1}s)",
+                    ci + 1,
+                    inputs.len(),
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+        }
+        if let Some(ref cp) = capture_path {
+            let cap = calib_inputs::stop();
+            save_captured_inputs(cp, cap)?;
+        }
+        (
+            eng.config().rms_eps,
+            by_boundary,
+            finals,
+            pred_finals,
+            weights,
+            is_pred,
+            target_ids,
+        )
+    };
+    residency.lock().unwrap().release_all()?;
+
+    let final_cat = Tensor::cat(&final_rows, 0)?.to_dtype(DType::F32)?;
+    let (s_rows, d_hidden) = final_cat.dims2()?;
+    let final_f32 = final_cat.flatten_all()?.to_vec1::<f32>()?;
+    let pred_cat = Tensor::cat(&pred_finals, 0)?.to_dtype(DType::F32)?;
+    let p_rows = pred_cat.dim(0)?;
+
+    let mut owned_tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for &b in &boundaries {
+        let chunks = by_boundary.remove(&b).unwrap_or_default();
+        let cat = Tensor::cat(&chunks, 0)?.to_dtype(DType::F32)?;
+        let (r, c) = cat.dims2()?;
+        let vals = cat.flatten_all()?.to_vec1::<f32>()?;
+        owned_tensors.push((
+            format!("blk.{b}.out"),
+            "F16",
+            vec![r, c],
+            f32_slice_to_f16_le(&vals),
+        ));
+    }
+    owned_tensors.push((
+        "final_hidden".to_string(),
+        "F16",
+        vec![s_rows, d_hidden],
+        f32_slice_to_f16_le(&final_f32),
+    ));
+    owned_tensors.push((
+        "tok_weight".to_string(),
+        "F32",
+        vec![weights_flat.len()],
+        f32_slice_to_le(&weights_flat),
+    ));
+    owned_tensors.push((
+        "is_pred".to_string(),
+        "U8",
+        vec![pred_mask_flat.len()],
+        pred_mask_flat,
+    ));
+    owned_tensors.push((
+        "target_ids".to_string(),
+        "U32",
+        vec![target_ids_flat.len()],
+        u32_slice_to_le(&target_ids_flat),
+    ));
+
+    if q8_only {
+        // Full untrimmed output.weight from base Q8 file so all vocab IDs match bf16/lm_head.weight.
+        let active_q8 = load_active(model_dir)?;
+        let wf = Arc::new(WeightFile::open(&active_q8.path)?);
+        let spec = ModelSpec::new(ModelId::Gocr, wf);
+        let mut r = residency.lock().unwrap();
+        let phase_out = Phase::new("output", [Group::Output]);
+        let loaded = r.enter(&spec, &phase_out)?;
+        let output_norm_eff = loaded[0]
+            .dense("output_norm.weight")?
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?;
+        let (top32_ids, top32_vals, probs) =
+            extract_top32_and_prob(&loaded[0], "output.weight", &pred_cat, &device)?;
+        drop(loaded);
+        r.release_all()?;
+        owned_tensors.push((
+            "output_norm_eff".to_string(),
+            "F32",
+            vec![output_norm_eff.len()],
+            f32_slice_to_le(&output_norm_eff),
+        ));
+        owned_tensors.push((
+            "rms_eps".to_string(),
+            "F32",
+            vec![1],
+            f32_slice_to_le(&[rms_eps]),
+        ));
+        owned_tensors.push((
+            "top32_ids".to_string(),
+            "U32",
+            vec![p_rows, 32],
+            u32_slice_to_le(&top32_ids),
+        ));
+        owned_tensors.push((
+            "top32_vals".to_string(),
+            "F32",
+            vec![p_rows, 32],
+            f32_slice_to_le(&top32_vals),
+        ));
+        owned_tensors.push((
+            "teacher_top1_prob".to_string(),
+            "F32",
+            vec![p_rows],
+            f32_slice_to_le(&probs),
+        ));
+    }
+
+    let entries: Vec<RawStEntry<'_>> = owned_tensors
+        .iter()
+        .map(|(n, dt, sh, b)| RawStEntry {
+            name: n.as_str(),
+            dtype: dt,
+            shape: sh.clone(),
+            bytes: b.as_slice(),
+        })
+        .collect();
+    let written = write_safetensors_raw(out_st, &entries)?;
+    println!(
+        "[gocr-boundary] saved {} rows ({} pred) x {} ({:.2} MB, {:.1}s) -> {}",
+        s_rows,
+        p_rows,
+        d_hidden,
+        written as f64 / 1048576.0,
+        t0.elapsed().as_secs_f64(),
+        out_st.display()
+    );
+    accel::finish_process(&device, 0);
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+const VERIFY_TEXTS: [&str; 16] = [
+    "Steam turbine governor valve differential pressure reached 1.48 MPa while upstream strainer DP rose from 18 kPa to 94 kPa over 12 minutes.",
+    "발전소 주증기 차단밸브(MSIV-01A) 차압이 1.24 MPa로 상승하였고 베어링 진동 실효값이 7.8 mm/s에 도달하여 예방정비가 필요합니다.",
+    "Reactor coolant pump seal injection flow dropped to 14.2 L/min after filter differential pressure exceeded 120 kPa.",
+    "냉각수 순환 펌프 P-204B 의 펌프 토출 압력이 0.62 MPa 로 저하되었으며 흡입 스트레이너 막힘이 의심됩니다.",
+    "CDU secondary coolant supply temperature climbed from 28.4 C to 36.9 C while rack delta-P fell by 38 percent.",
+    "AI 데이터센터 랙 열교환기 입출구 온도 차가 11.5 K 로 확대되어 냉각수 유량 제어밸브 개도 점검이 필요합니다.",
+    "Ultrasonic acoustic emission in the 28-44 kHz subband surged by 18.5 dB near valve V-312 indicating early seat cavitation.",
+    "고압 급수가열기 쉘 측 드레인 밸브 LV-408 에서 32 kHz 대역 캐비테이션 음향 신호가 검출되었습니다.",
+    "fn q2_0_g128_dot(x: &[f32], q: &[u8]) -> f32 { let mut acc = 0.0f32; for g in 0..q.len()/34 { acc += g as f32; } acc }",
+    "SELECT equipment_id, MAX(vibration_rms), AVG(temp_c) FROM sensor_60s WHERE facility = 'AIDC-02' GROUP BY equipment_id;",
+    "Emergency Operating Procedure EOP-104: Isolate affected branch manually only after confirming redundant train availability >= 100%.",
+    "비상운전절차서 EOP-207: 예비 펌프 P-102B 기동 및 압력 정상화 확인 전까지 주 라인 차단 밸브를 폐쇄하지 마십시오.",
+    "Transformer oil dissolved gas analysis: H2 42 ppm, CH4 18 ppm, C2H2 0 ppm, winding hot-spot temperature 74.2 C.",
+    "변압기 유중가스 분석 결과 수소가스 42 ppm, 아세틸렌 0 ppm 으로 정상 허용치 이내이나 냉각팬 점검을 권장합니다.",
+    "UPS inverter bus DC link voltage stabilized at 718 V with total harmonic distortion below 1.9% across all three phases.",
+    "무정전 전원장치 인버터 직류 링크 전압은 718 V 로 안정적이며 3상 고조파 왜곡률은 1.8% 입니다.",
+];
+
+const GREEDY_PROMPTS: [(&str, &str); 4] = [
+    ("Answer in one concise English sentence.", "What happens to differential pressure across a clogged pump suction strainer?"),
+    ("한국어로 한 문장으로만 답하세요.", "베어링 마찰과 밸브 캐비테이션이 주로 나타나는 초음파 주파수 대역의 특징을 설명하세요."),
+    ("Reply with the exact SQL query only.", "Write a SQL query returning avg(temp_c) from readings grouped by rack_id."),
+    ("한국어로 정확히 답하세요.", "압력 1.5 MPa 는 몇 kPa 입니까?"),
+];
+
+fn cmd_zoro_verify(pos: &[String], all: &[String]) -> Result<()> {
+    if pos.len() < 3 {
+        bail!("usage: bonsai_calib zoro-verify <model_dir> <out_json> [--q8] [--ref-json <q8_ref.json>] [--texts-dir <dir>]");
+    }
+    let model_dir = Path::new(&pos[1]);
+    let out_json = Path::new(&pos[2]);
+    let q8_only = has_flag(all, "--q8");
+    let ref_path = flag_value(all, "--ref-json").map(PathBuf::from);
+    let _texts_dir = flag_value(all, "--texts-dir");
+
+    std::env::set_var(PYRAMID_ENV, if q8_only { "0" } else { "1" });
+    let device = accel::select_device()?;
+    let residency = Residency::shared(device.clone(), Budget::auto(&device));
+    let bb = ZoroBackbone::open_variant(model_dir, residency.clone(), StreamMode::Auto, q8_only)?;
+    let quant = bb.quant();
+    println!(
+        "[zoro-verify] quant={} device={}",
+        quant,
+        accel::backend_name(&device)
+    );
+
+    let t0 = Instant::now();
+    let mut seq_nlls = Vec::with_capacity(VERIFY_TEXTS.len());
+    let mut seq_tokens = Vec::with_capacity(VERIFY_TEXTS.len());
+    let mut total_nll = 0.0f64;
+    let mut total_toks = 0usize;
+    let mut top1_matches = 0usize;
+    let mut greedy_texts = Vec::with_capacity(GREEDY_PROMPTS.len());
+    let mut greedy_toks = 0usize;
+    let mut greedy_ms = 0.0f64;
+
+    if let Some(ref rp) = ref_path.filter(|p| p.exists() && !q8_only) {
+        let ref_doc: Value = serde_json::from_str(&fs::read_to_string(rp)?)?;
+        let ref_nll = ref_doc["mean_nll"].as_f64().unwrap_or(0.0);
+        let ref_top1: Vec<Vec<u32>> = ref_doc["teacher_top1"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                a.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_u64().unwrap() as u32)
+                    .collect()
+            })
+            .collect();
+        let ref_greedy: Vec<String> = ref_doc["greedy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["text"].as_str().unwrap().to_string())
+            .collect();
+
+        let mut same_top1 = 0usize;
+        for (i, text) in VERIFY_TEXTS.iter().enumerate() {
+            let ids = bb.tokenizer().encode(text)?.ids;
+            let split = (ids.len() / 3).max(4);
+            let s = bb.model().score_text(&ids[..split], &ids[split..])?;
+            let nll: f64 = s.iter().map(|x| x.0 as f64).sum();
+            total_nll += nll;
+            total_toks += s.len();
+            top1_matches += s.iter().zip(&ids[split..]).filter(|(x, want)| x.1 == **want).count();
+            same_top1 += s
+                .iter()
+                .zip(&ref_top1[i])
+                .filter(|(a, b)| a.1 == **b)
+                .count();
+            seq_nlls.push(nll / s.len().max(1) as f64);
+            seq_tokens.push(s.len());
+        }
+        let mut greedy_exact = 0usize;
+        for (i, (sys, usr)) in GREEDY_PROMPTS.iter().enumerate() {
+            let w = bb.write(sys, usr, 32)?;
+            greedy_toks += w.tokens;
+            greedy_ms += w.decode_ms;
+            if w.text == ref_greedy[i] {
+                greedy_exact += 1;
+            }
+            greedy_texts.push(json!({ "text": w.text, "ref": ref_greedy[i], "same": w.text == ref_greedy[i], "tokens": w.tokens }));
+        }
+        let mean_nll = total_nll / total_toks.max(1) as f64;
+        let dnll = mean_nll - ref_nll;
+        let doc = json!({
+            "quant": quant,
+            "tokens": total_toks,
+            "mean_nll": mean_nll,
+            "ref_nll": ref_nll,
+            "dnll": dnll,
+            "top1_gt_acc": top1_matches as f64 / total_toks.max(1) as f64,
+            "top1_q8_match": same_top1 as f64 / total_toks.max(1) as f64,
+            "same_top1": same_top1,
+            "greedy_exact": greedy_exact,
+            "greedy_total": GREEDY_PROMPTS.len(),
+            "ms_per_token": greedy_ms / greedy_toks.max(1) as f64,
+            "seconds": t0.elapsed().as_secs_f64(),
+            "greedy": greedy_texts,
+        });
+        fs::write(out_json, serde_json::to_string_pretty(&doc)?)?;
+        println!(
+            "[zoro-verify] {quant} · NLL {mean_nll:.5} (ΔNLL {dnll:+.5}) · q8_top1 {same_top1}/{total_toks} ({:.2}%) · greedy {greedy_exact}/{} · {:.1} ms/tok",
+            100.0 * same_top1 as f64 / total_toks.max(1) as f64,
+            GREEDY_PROMPTS.len(),
+            greedy_ms / greedy_toks.max(1) as f64
+        );
+    } else {
+        let mut teacher_top1 = Vec::with_capacity(VERIFY_TEXTS.len());
+        for text in &VERIFY_TEXTS {
+            let ids = bb.tokenizer().encode(text)?.ids;
+            let split = (ids.len() / 3).max(4);
+            let s = bb.model().score_text(&ids[..split], &ids[split..])?;
+            let nll: f64 = s.iter().map(|x| x.0 as f64).sum();
+            total_nll += nll;
+            total_toks += s.len();
+            top1_matches += s.iter().zip(&ids[split..]).filter(|(x, want)| x.1 == **want).count();
+            teacher_top1.push(s.iter().map(|x| x.1).collect::<Vec<u32>>());
+            seq_nlls.push(nll / s.len().max(1) as f64);
+            seq_tokens.push(s.len());
+        }
+        for &(sys, usr) in &GREEDY_PROMPTS {
+            let w = bb.write(sys, usr, 32)?;
+            greedy_toks += w.tokens;
+            greedy_ms += w.decode_ms;
+            greedy_texts.push(json!({ "text": w.text, "tokens": w.tokens }));
+        }
+        let mean_nll = total_nll / total_toks.max(1) as f64;
+        let doc = json!({
+            "quant": quant,
+            "tokens": total_toks,
+            "mean_nll": mean_nll,
+            "top1_gt_acc": top1_matches as f64 / total_toks.max(1) as f64,
+            "teacher_top1": teacher_top1,
+            "greedy": greedy_texts,
+            "ms_per_token": greedy_ms / greedy_toks.max(1) as f64,
+            "seconds": t0.elapsed().as_secs_f64(),
+        });
+        fs::write(out_json, serde_json::to_string_pretty(&doc)?)?;
+        println!(
+            "[zoro-verify] REF {quant} · tokens {total_toks} · mean_nll {mean_nll:.5} · {:.1} ms/tok -> {}",
+            greedy_ms / greedy_toks.max(1) as f64,
+            out_json.display()
+        );
+    }
+
+    drop(bb);
+    residency.lock().unwrap().release_all()?;
+    accel::finish_process(&device, 0);
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let pos = positional_args(&all);
+    match pos.first().map(String::as_str) {
+        Some("pyramid") => cmd_pyramid(&pos, &all),
+        Some("zoro-boundary") => cmd_zoro_boundary(&pos, &all),
+        Some("zoro-pointer-hidden") => cmd_zoro_pointer_hidden(&pos, &all),
+        Some("gocr-boundary") => cmd_gocr_boundary(&pos, &all),
+        Some("zoro-verify") => cmd_zoro_verify(&pos, &all),
+        other => bail!("unknown subcommand {other:?}; expected pyramid | zoro-boundary | zoro-pointer-hidden | gocr-boundary | zoro-verify"),
+    }
+}

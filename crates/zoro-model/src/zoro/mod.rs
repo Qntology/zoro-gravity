@@ -18,19 +18,21 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
+use candle_core::{Device, Tensor};
 use serde_json::json;
 
-use self::model::{rows_to_host, GenerateOptions, StreamMode, ZoroModel};
+use self::model::{rows_to_host, AudioSlot, GenerateOptions, StreamMode, ZoroModel};
+use crate::av_bridge::AvBridge;
+use crate::fisher_stem::FisherStem;
+use crate::jev_head::JevHead;
+use crate::pointer::{AudioSlotInput, Backbone, MultimodalInput, PointerHidden, PointerModel, PointerPrompt};
+use crate::writer::{through_last_sentence, TextWriter};
 use zoro_runtime::gguf_model::{load_active, load_active_on};
-use zoro_runtime::residency::Requant;
-use crate::jev_head::{JevHead, HIDDEN};
-use crate::pointer::{Backbone, PointerHidden, PointerModel, PointerPrompt};
-use zoro_runtime::residency::SharedResidency;
+use zoro_runtime::residency::{Requant, SharedResidency};
 use zoro_runtime::speculative::{BlockDiffusion, Speculation};
 use zoro_runtime::tokenizer::{token_covering, ModelTokenizer};
 use zoro_runtime::trace;
 use zoro_runtime::weights::WeightFile;
-use crate::writer::{through_last_sentence, TextWriter};
 
 pub use config::{LayerKind, ZoroConfig};
 
@@ -91,6 +93,10 @@ pub struct ZoroBackbone {
     tokenizer: ModelTokenizer,
     /// 글쓰기에 쓰는 추측의 양
     speculation: Speculation,
+    /// CPU 상주 음향 · 진동 스템 (`fisher_stem.safetensors`, 선택)
+    fisher: Option<Arc<FisherStem>>,
+    /// 오디오 · 진동 → Zoro-1 소프트 토큰 브리지 + 256d 선행 프로브 (`zoro_av_bridge.safetensors`, 선택)
+    av_bridge: Option<Arc<AvBridge>>,
     /// 생성 하나(출력 투영 다시 자르기 → 생성)를 통째로 묶는 잠금. 글쓰기(writer)와 문서 판독(reader)이 이 백본 하나를 나눠 쓰는데
     /// (`SharedBackbone`), 투영은 모델 안의 공유 상태라 둘이 겹치면 한쪽이 자른 행으로 다른 쪽이 생성하고, 상주 관리자가 올린 행과
     /// 행 번호표가 어긋날 수 있었습니다. GPU 는 어차피 한 번에 생성 하나를 돌립니다.
@@ -116,10 +122,11 @@ impl ZoroBackbone {
             bail!("zoro 모델 폴더가 아닙니다: {} ({})", model_dir.display(), active.architecture);
         }
         let file = Arc::new(WeightFile::open(&active.path)?);
+        let sidecar = active.open_sidecar()?;
         let tokenizer = ModelTokenizer::from_file(&model_dir.join("tokenizer.json"))?;
         // GGUF 에 없으면 모델 폴더의 설정을 씁니다 (예전에 변환한 파일).
         let diffusion = BlockDiffusion::resolve(&file, model_dir)?;
-        let mut model = ZoroModel::new(file, residency, mode)?.with_diffusion(diffusion)?.with_trim(&tokenizer)?;
+        let mut model = ZoroModel::new_with_sidecar(file, sidecar, residency, mode)?.with_diffusion(diffusion)?.with_trim(&tokenizer)?;
         if let Some(path) = &active.mmproj {
             // 매핑만 합니다. 비전 단계가 없으면 이 파일의 텐서는 읽지 않습니다.
             model = model.with_mmproj(Arc::new(WeightFile::open(path)?));
@@ -129,7 +136,89 @@ impl ZoroBackbone {
             Ok(v) => parse_speculation(&v)?,
             Err(_) => model.default_speculation(),
         };
-        Ok(Self { model, tokenizer, speculation, run: std::sync::Mutex::new(()) })
+        let fisher = {
+            let p = model_dir.join("fisher_stem.safetensors");
+            if p.is_file() {
+                match FisherStem::from_safetensors(&p) {
+                    Ok(s) => Some(Arc::new(s)),
+                    Err(e) => {
+                        eprintln!("[ZORO-AV] fisher_stem 을 열지 못해 텍스트 전용으로 둡니다: {e:#}");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        let av_bridge = {
+            let p = model_dir.join("zoro_av_bridge.safetensors");
+            if p.is_file() {
+                match AvBridge::from_safetensors(&p) {
+                    Ok(b) => Some(Arc::new(b)),
+                    Err(e) => {
+                        eprintln!("[ZORO-AV] zoro_av_bridge 를 열지 못해 텍스트 전용으로 둡니다: {e:#}");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        Ok(Self { model, tokenizer, speculation, fisher, av_bridge, run: std::sync::Mutex::new(()) })
+    }
+
+    pub fn with_fisher_stem(mut self, fisher: Arc<FisherStem>) -> Self {
+        self.fisher = Some(fisher);
+        self
+    }
+
+    pub fn with_av_bridge(mut self, bridge: Arc<AvBridge>) -> Self {
+        self.av_bridge = Some(bridge);
+        self
+    }
+
+    pub fn fisher_stem(&self) -> Option<&Arc<FisherStem>> {
+        self.fisher.as_ref()
+    }
+
+    pub fn av_bridge(&self) -> Option<&Arc<AvBridge>> {
+        self.av_bridge.as_ref()
+    }
+
+    fn prepare_audio_soft_tokens(&self, audio: &AudioSlotInput) -> Option<(Tensor, usize)> {
+        let (fisher, bridge) = (self.fisher.as_ref()?, self.av_bridge.as_ref()?);
+        let cur = match fisher.encode_waveform(&audio.samples, audio.sample_rate, audio.band_range) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[ZORO-AV] FISHER 인코딩 실패 → 텍스트 전용 폴백: {e:#}");
+                return None;
+            }
+        };
+        let bridge_out = match &audio.reference_samples {
+            Some(ref_samples) => match fisher.encode_waveform(ref_samples, audio.sample_rate, audio.band_range) {
+                Ok(prev) => bridge.encode_pair(&prev.band_features, &cur.band_features),
+                Err(e) => {
+                    eprintln!("[ZORO-AV] 기준 오디오 인코딩 실패 → 현재 창만 사용: {e:#}");
+                    bridge.encode_bands(&cur.band_features, 0)
+                }
+            },
+            None => bridge.encode_bands(&cur.band_features, 0),
+        };
+        let out = match bridge_out {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("[ZORO-AV] 브리지 워치독 발동 → 텍스트 전용 폴백: {e:#}");
+                return None;
+            }
+        };
+        let hidden_dim = self.model.config().hidden;
+        match Tensor::from_vec(out.soft_tokens, (out.num_tokens, hidden_dim), &Device::Cpu) {
+            Ok(t) => Some((t, out.num_tokens)),
+            Err(e) => {
+                eprintln!("[ZORO-AV] 오디오 텐서 변환 실패 → 텍스트 전용 폴백: {e:#}");
+                None
+            }
+        }
     }
 
     fn lock_run(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -341,12 +430,100 @@ impl Backbone for ZoroBackbone {
         let hidden = self.model.hidden_states(&enc.ids)?;
         let picked = rows_to_host(&hidden, &rows)?;
         dump("pointer", json!({ "text": prompt.text, "query_byte": prompt.query_byte, "option_bytes": prompt.option_bytes, "quant": self.quant() }));
-        if picked.iter().any(|r| r.len() != HIDDEN) {
-            bail!("은닉 차원이 {HIDDEN} 이 아닙니다: {}", picked[0].len());
+        let expected_dim = self.model.config().hidden;
+        if picked.iter().any(|r| r.len() != expected_dim) {
+            bail!("은닉 차원이 {expected_dim} 이 아닙니다: {}", picked[0].len());
         }
         let mut it = picked.into_iter();
         let query = it.next().expect("질의 행");
         Ok(PointerHidden { query, options: it.flatten().collect() })
+    }
+
+    fn encode_multimodal(&self, prompt: &PointerPrompt, mm: &MultimodalInput) -> Result<(PointerHidden, bool)> {
+        if mm.is_empty() {
+            return Ok((self.encode(prompt)?, false));
+        }
+        let split = prompt.user_prefix_byte()?;
+        let prefix_ids = self.tokenizer.encode(&prompt.text[..split])?.ids;
+        let body_enc = self.tokenizer.encode(&prompt.text[split..])?;
+        let body_query = token_covering(&body_enc.offsets, prompt.query_byte - split)
+            .with_context(|| format!("질의 위치(바이트 {})를 덮는 토큰이 없습니다", prompt.query_byte))?;
+        let mut body_opt_rows = Vec::with_capacity(prompt.option_bytes.len());
+        for (i, &b) in prompt.option_bytes.iter().enumerate() {
+            body_opt_rows.push(
+                token_covering(&body_enc.offsets, b - split)
+                    .with_context(|| format!("선택지 {i} 의 위치(바이트 {b})를 덮는 토큰이 없습니다"))?,
+            );
+        }
+
+        let mut ids = prefix_ids;
+        let prepared_vis = if let Some(vis) = &mm.vision {
+            if let (Ok(cfg), Some(vs), Some(vpad), Some(ve)) = (
+                self.model.vision_config(),
+                self.tokenizer.token_to_id("<|vision_start|>"),
+                self.tokenizer.token_to_id("<|image_pad|>"),
+                self.tokenizer.token_to_id("<|vision_end|>"),
+            ) {
+                let vimg = vision::prepare(&vis.image, &cfg, vis.max_pixels)?;
+                let slot = model::ImageSlot {
+                    at: ids.len() + 1,
+                    rows: vimg.grid_h / cfg.merge,
+                    cols: vimg.grid_w / cfg.merge,
+                };
+                ids.push(vs);
+                ids.extend(std::iter::repeat_n(vpad, slot.tokens()));
+                ids.push(ve);
+                Some((vimg, slot))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let prepared_aud = if let Some(aud) = &mm.audio {
+            if let (Some((tensor, n_tokens)), Some(as_id), Some(apad), Some(ae_id)) = (
+                self.prepare_audio_soft_tokens(aud),
+                self.tokenizer.token_to_id("<|audio_start|>"),
+                self.tokenizer.token_to_id("<|audio_pad|>"),
+                self.tokenizer.token_to_id("<|audio_end|>"),
+            ) {
+                let slot = AudioSlot { at: ids.len() + 1, tokens: n_tokens };
+                ids.push(as_id);
+                ids.extend(std::iter::repeat_n(apad, n_tokens));
+                ids.push(ae_id);
+                Some((tensor, slot))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if prepared_vis.is_none() && prepared_aud.is_none() {
+            return Ok((self.encode(prompt)?, false));
+        }
+
+        let body_start = ids.len();
+        ids.extend_from_slice(&body_enc.ids);
+        let mut rows = vec![body_start + body_query];
+        for r in body_opt_rows {
+            rows.push(body_start + r);
+        }
+
+        let hidden = self.model.hidden_states_multimodal(
+            &ids,
+            prepared_vis.as_ref().map(|(img, s)| (img, *s)),
+            prepared_aud.as_ref().map(|(t, s)| (t, *s)),
+        )?;
+        let picked = rows_to_host(&hidden, &rows)?;
+        let expected_dim = self.model.config().hidden;
+        if picked.iter().any(|r| r.len() != expected_dim) {
+            bail!("은닉 차원이 {expected_dim} 이 아닙니다: {}", picked[0].len());
+        }
+        let mut it = picked.into_iter();
+        let query = it.next().expect("질의 행");
+        Ok((PointerHidden { query, options: it.flatten().collect() }, true))
     }
 }
 
@@ -366,6 +543,10 @@ impl Backbone for SharedBackbone {
     fn encode(&self, prompt: &PointerPrompt) -> Result<PointerHidden> {
         self.0.encode(prompt)
     }
+
+    fn encode_multimodal(&self, prompt: &PointerPrompt, mm: &MultimodalInput) -> Result<(PointerHidden, bool)> {
+        self.0.encode_multimodal(prompt, mm)
+    }
 }
 
 impl TextWriter for SharedBackbone {
@@ -374,16 +555,117 @@ impl TextWriter for SharedBackbone {
     }
 }
 
+fn build_pointer_model(backbone: Box<dyn Backbone>, model_dir: &Path) -> Result<PointerModel> {
+    let head = JevHead::from_safetensors(&model_dir.join("jev_head.safetensors"))?;
+    let mut pm = PointerModel::new(backbone, head);
+    let av_path = model_dir.join("jev_av_head.safetensors");
+    if av_path.is_file() {
+        match JevHead::from_safetensors_calibrated(&av_path) {
+            Ok(av_head) => pm = pm.with_av_head(av_head),
+            Err(e) => eprintln!("[ZORO-AV] jev_av_head 를 읽지 못해 기본 jev_head 로 둡니다: {e:#}"),
+        }
+    }
+    Ok(pm)
+}
+
 /// 판단 모델과 글쓰기 모델을 한 백본으로 엽니다. 가중치는 쓸 때 단계별로 올라옵니다.
 pub fn open_engine_models(model_dir: &Path, residency: SharedResidency) -> Result<(PointerModel, SharedBackbone)> {
     let backbone = SharedBackbone(Arc::new(ZoroBackbone::open(model_dir, residency)?));
-    let head = JevHead::from_safetensors(&model_dir.join("jev_head.safetensors"))?;
-    Ok((PointerModel::new(Box::new(backbone.clone()), head), backbone))
+    Ok((build_pointer_model(Box::new(backbone.clone()), model_dir)?, backbone))
 }
 
 /// zoro 백본과 `jev_head` 로 판단 모델을 만듭니다. `residency` 는 gocr 등 다른 모델과 공유해야 "한 번에 한 모델"이 지켜집니다.
 pub fn open_decision_model(model_dir: &Path, residency: SharedResidency) -> Result<PointerModel> {
     let backbone = ZoroBackbone::open(model_dir, residency)?;
-    let head = JevHead::from_safetensors(&model_dir.join("jev_head.safetensors"))?;
-    Ok(PointerModel::new(Box::new(backbone), head))
+    build_pointer_model(Box::new(backbone), model_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zoro::reference::MiniZoro;
+    use tokenizers::models::bpe::{Vocab, BPE};
+    use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+    use tokenizers::{AddedToken, Tokenizer};
+    use zoro_runtime::residency::{Budget, Residency};
+    use zoro_runtime::weights::testing::TempDir;
+
+    fn test_tokenizer() -> ModelTokenizer {
+        let mut chars: Vec<char> = ByteLevel::alphabet().into_iter().collect();
+        chars.sort();
+        let vocab: Vocab = chars.iter().enumerate().map(|(i, c)| (c.to_string(), i as u32)).collect();
+        let specials = [
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|vision_start|>",
+            "<|image_pad|>",
+            "<|vision_end|>",
+            "<|audio_start|>",
+            "<|audio_pad|>",
+            "<|audio_end|>",
+        ];
+        let bpe = BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap();
+        let mut tk = Tokenizer::new(bpe);
+        tk.with_pre_tokenizer(Some(ByteLevel::default().add_prefix_space(false)));
+        tk.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        let added: Vec<AddedToken> = specials.iter().map(|s| AddedToken::from(*s, true)).collect();
+        tk.add_special_tokens(added).unwrap();
+        ModelTokenizer::from_tokenizer(tk)
+    }
+
+    fn vision_model_for_test(dir: &TempDir, res: SharedResidency) -> ZoroModel {
+        let file = MiniZoro::new().write(dir, false).unwrap();
+        let m = ZoroModel::new(file, res, StreamMode::Resident).unwrap();
+        m.with_mmproj(vision::tiny_mmproj(dir, 64))
+    }
+
+    #[test]
+    fn multimodal_prompt_shifts_option_rows_and_falls_back_cleanly() -> Result<()> {
+        let dir = TempDir::new("zm-mm-backbone");
+        let res = Residency::shared(Device::Cpu, Budget::unlimited());
+        let m = vision_model_for_test(&dir, res);
+        let tk = test_tokenizer();
+        let backbone = ZoroBackbone {
+            model: m,
+            tokenizer: tk,
+            speculation: Speculation::NONE,
+            fisher: None,
+            av_bridge: None,
+            run: std::sync::Mutex::new(()),
+        };
+        let prompt = PointerPrompt::render_raw("sys", "task", &[("k", "v")], &["OPT_A", "OPT_B"]);
+        let text_only = backbone.encode(&prompt)?;
+        assert_eq!(text_only.query.len(), 64);
+        assert_eq!(text_only.options.len(), 128);
+
+        // Without sidecars, audio-only cleanly falls back to text-only (`used_mm = false`) and matches `encode`.
+        let aud_only = MultimodalInput {
+            vision: None,
+            audio: Some(AudioSlotInput {
+                samples: vec![0.1; 1000],
+                sample_rate: 100_000,
+                band_range: None,
+                reference_samples: None,
+            }),
+        };
+        let (fb, used_mm) = backbone.encode_multimodal(&prompt, &aud_only)?;
+        assert!(!used_mm);
+        assert_eq!(fb, text_only);
+
+        // With vision image (`mmproj` present), `used_mm = true` and output dim matches.
+        let mut img = image::RgbImage::new(8, 8);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([(x * 20) as u8, (y * 10) as u8, 50]);
+        }
+        let vis_mm = MultimodalInput {
+            vision: Some(crate::pointer::VisionSlotInput { image: img, max_pixels: 64 }),
+            audio: None,
+        };
+        let (vh, used_v) = backbone.encode_multimodal(&prompt, &vis_mm)?;
+        assert!(used_v);
+        assert_eq!(vh.query.len(), 64);
+        assert_eq!(vh.options.len(), 128);
+        assert_ne!(vh.query, text_only.query);
+        Ok(())
+    }
 }

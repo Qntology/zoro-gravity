@@ -18,16 +18,17 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
 use candle_core::delta_rule::GdnConfig;
-use candle_core::{Device, Tensor};
+use candle_core::{DType, Device, Tensor};
 use candle_nn::ops::sigmoid;
 
 use super::config::{LayerKind, ZoroConfig};
 use super::vision;
 use super::ops::{gated_delta_state, gated_delta_state_on_host, gated_delta_step, gated_delta_step_on_host, gdn_config, gdn_on_device, GdnState, GdnWeights};
 use zoro_runtime::attention::{causal_attention, residual_rms_norm_inplace, rms_norm, AttnMode, Causal, LayerCache, Rope, StepMask, ATTN_QUERY_CHUNK};
+use zoro_runtime::bonsai::BonsaiSidecar;
 use zoro_runtime::head::{self, HeadMap};
 use zoro_runtime::kv_turbo::{self, KvCodec, KvShape};
-use zoro_runtime::residency::{estimate_group_bytes, headroom_bytes_for, Budget, Group, Loaded, ModelId, ModelSpec, Phase, Prepare, Requant, Residency, SharedResidency};
+use zoro_runtime::residency::{headroom_bytes_for, spec_group_bytes, Budget, Group, Loaded, ModelId, ModelSpec, Phase, Prepare, Requant, Residency, SharedResidency};
 use zoro_runtime::speculative::{decode_stream, BlockDiffusion, Speculation, StreamModel, StreamOptions};
 use zoro_runtime::weights::WeightFile;
 
@@ -133,12 +134,12 @@ fn whole(n: usize) -> Vec<Range<usize>> {
     std::iter::once(0..n).collect()
 }
 
-fn plan_phases(cfg: &ZoroConfig, file: &WeightFile, device: &Device, budget: Budget, mode: StreamMode) -> Result<Vec<Phase>> {
+fn plan_phases(cfg: &ZoroConfig, spec: &ModelSpec, device: &Device, budget: Budget, mode: StreamMode) -> Result<Vec<Phase>> {
     let n = cfg.n_layers;
     let per_block = (0..n)
-        .map(|i| estimate_group_bytes(file, Group::blocks(i..i + 1), device))
+        .map(|i| spec_group_bytes(spec, Group::blocks(i..i + 1), device))
         .collect::<Result<Vec<_>>>()?;
-    let output = estimate_group_bytes(file, Group::Output, device)?;
+    let output = spec_group_bytes(spec, Group::Output, device)?;
     let ranges: Vec<Range<usize>> = match mode {
         StreamMode::Resident => whole(n),
         StreamMode::Chunks(k) => (0..n).step_by(k).map(|s| s..(s + k).min(n)).collect(),
@@ -163,10 +164,10 @@ fn plan_phases(cfg: &ZoroConfig, file: &WeightFile, device: &Device, budget: Bud
         .collect())
 }
 
-/// 파일의 텐서 모양이 이 구조 값과 맞는지 확인해, 잘못된 파일을 첫 순전파 전에 알립니다.
-fn validate_tensors(cfg: &ZoroConfig, file: &WeightFile) -> Result<()> {
+/// 파일(및 Bonsai 사이드카)의 텐서 모양이 이 구조 값과 맞는지 확인해, 잘못된 파일을 첫 순전파 전에 알립니다.
+fn validate_tensors(cfg: &ZoroConfig, spec: &ModelSpec) -> Result<()> {
     let check = |name: &str, want: &[usize]| -> Result<()> {
-        let got = file.info(name)?.dims;
+        let got = spec.tensor_dims(name)?;
         if got != want {
             bail!("{name} 의 모양이 {want:?} 이어야 하는데 {got:?} 입니다");
         }
@@ -305,6 +306,76 @@ impl ImageSlot {
     }
 }
 
+/// 프롬프트 안 오디오 소프트 토큰 구간: `ids[at..at + tokens]` 가 `<|audio_pad|>` 이고, 그 자리에 `[tokens, hidden]` 을 넣습니다.
+/// 3축 위치는 시간 창 순서를 따라 `[p+k, p+k, p+k]` 로 늘어납니다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioSlot {
+    pub at: usize,
+    pub tokens: usize,
+}
+
+/// 텍스트 · 비전(`2×2` 격자) · 오디오(순차 시간 좌표) 구간이 섞인 프롬프트의 3축 mRoPE 위치와 다음 토큰 `delta` 를 계산합니다.
+pub fn multimodal_positions(n: usize, vision: Option<ImageSlot>, audio: Option<AudioSlot>) -> Result<(Vec<Pos3>, i64)> {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Vis(usize, usize),
+        Aud(usize),
+    }
+    let mut spans: Vec<(usize, usize, Kind)> = Vec::new();
+    if let Some(v) = vision {
+        spans.push((v.at, v.tokens(), Kind::Vis(v.rows, v.cols)));
+    }
+    if let Some(a) = audio {
+        spans.push((a.at, a.tokens, Kind::Aud(a.tokens)));
+    }
+    spans.sort_by_key(|s| s.0);
+    for (idx, &(at, len, _)) in spans.iter().enumerate() {
+        if len == 0 {
+            bail!("모달리티 슬롯 길이는 1 이상이어야 합니다");
+        }
+        if at + len > n {
+            bail!("모달리티 슬롯 ({at}..{}) 이 프롬프트 길이 {n} 를 넘습니다", at + len);
+        }
+        if idx + 1 < spans.len() && at + len > spans[idx + 1].0 {
+            bail!("모달리티 슬롯 ({at}..{}) 와 ({}) 이 겹칩니다", at + len, spans[idx + 1].0);
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut cursor = 0usize;
+    let mut pos = 0u32;
+    for (at, len, kind) in spans {
+        while cursor < at {
+            out.push([pos; 3]);
+            cursor += 1;
+            pos += 1;
+        }
+        match kind {
+            Kind::Vis(rows, cols) => {
+                for r in 0..rows as u32 {
+                    for c in 0..cols as u32 {
+                        out.push([pos, pos + r, pos + c]);
+                    }
+                }
+                cursor += len;
+                pos += rows.max(cols) as u32;
+            }
+            Kind::Aud(toks) => {
+                for k in 0..toks as u32 {
+                    out.push([pos + k; 3]);
+                }
+                cursor += len;
+                pos += toks as u32;
+            }
+        }
+    }
+    while cursor < n {
+        out.push([pos; 3]);
+        cursor += 1;
+        pos += 1;
+    }
+    Ok((out, pos as i64 - n as i64))
+}
+
 /// 선형 주의에 넣은 순환 입력. 앞 몇 토큰만 상태에 넣을 때 이 값으로 그 자리의 상태를 다시 계산합니다.
 struct GdnInputs {
     mixed: Tensor,
@@ -405,6 +476,7 @@ pub struct ZoroModel {
     cfg: ZoroConfig,
     spec: ModelSpec,
     residency: SharedResidency,
+    stream_mode: StreamMode,
     plan: Vec<Phase>,
     /// 블록 디퓨전 설정. 없으면 초안을 쓰지 않습니다.
     diffusion: Option<BlockDiffusion>,
@@ -418,17 +490,50 @@ pub struct ZoroModel {
 
 impl ZoroModel {
     pub fn new(file: Arc<WeightFile>, residency: SharedResidency, mode: StreamMode) -> Result<Self> {
+        Self::new_with_sidecar(file, None, residency, mode)
+    }
+
+    pub fn new_with_sidecar(
+        file: Arc<WeightFile>,
+        sidecar: Option<Arc<BonsaiSidecar>>,
+        residency: SharedResidency,
+        mode: StreamMode,
+    ) -> Result<Self> {
         let cfg = ZoroConfig::from_file(&file)?;
-        validate_tensors(&cfg, &file)?;
-        let spec = ModelSpec::new(ModelId::Zoro, Arc::clone(&file)).with_prepare(PREPARE);
+        let mut spec = ModelSpec::new(ModelId::Zoro, Arc::clone(&file)).with_prepare(PREPARE);
+        if let Some(sc) = sidecar {
+            spec = spec.with_sidecar(sc);
+        }
+        validate_tensors(&cfg, &spec)?;
         let (device, budget) = {
             let r = residency.lock().unwrap_or_else(|p| p.into_inner());
             (r.device().clone(), r.budget())
         };
-        let plan = plan_phases(&cfg, &file, &device, budget, mode)?;
+        let plan = plan_phases(&cfg, &spec, &device, budget, mode)?;
         let diffusion = BlockDiffusion::from_file(&file)?.map(|d| d.validate(cfg.vocab)).transpose()?;
         let head = HeadMap::from_file(&file, "zoro", cfg.vocab)?.map(Arc::new);
-        Ok(Self { cfg, spec, residency, plan, diffusion, host: Mutex::new(HashMap::new()), head: std::sync::RwLock::new(head), trim: None })
+        Ok(Self {
+            cfg,
+            spec,
+            residency,
+            stream_mode: mode,
+            plan,
+            diffusion,
+            host: Mutex::new(HashMap::new()),
+            head: std::sync::RwLock::new(head),
+            trim: None,
+        })
+    }
+
+    /// Ternary Bonsai 사이드카 파일을 붙이고 단계 계획을 재계산합니다.
+    pub fn with_sidecar(mut self, sidecar: Arc<BonsaiSidecar>) -> Result<Self> {
+        self.spec = self.spec.with_sidecar(sidecar);
+        let (device, budget) = {
+            let r = self.residency.lock().unwrap_or_else(|p| p.into_inner());
+            (r.device().clone(), r.budget())
+        };
+        self.plan = plan_phases(&self.cfg, &self.spec, &device, budget, self.stream_mode)?;
+        Ok(self)
     }
 
     /// 🌟 [VOCAB TRIM] 출력 투영을 잘라 냅니다 (`BLUEPRINT_TRIM` · `BLUEPRINT_TRIM_LANGS`, 기본 `full` · 문서 언어 자동).
@@ -533,21 +638,16 @@ impl ZoroModel {
 
     /// 최종 정규화 전 · 후의 은닉 상태 `([T, hidden], [T, hidden])`
     pub fn hidden_states_pair(&self, ids: &[u32]) -> Result<(Tensor, Tensor)> {
-        if ids.is_empty() {
-            bail!("토큰이 없습니다");
-        }
+        self.check_ids(ids)?;
         if ids.len() > MAX_TOKENS {
             bail!("토큰 {}개는 한 번에 처리할 수 있는 {MAX_TOKENS}개를 넘습니다", ids.len());
-        }
-        if let Some(bad) = ids.iter().find(|&&id| id as usize >= self.cfg.vocab) {
-            bail!("토큰 번호 {bad} 가 어휘 크기 {} 를 넘습니다", self.cfg.vocab);
         }
         let mut res = self.residency.lock().unwrap_or_else(|p| p.into_inner());
         let device = res.device().clone();
         let t = ids.len();
 
         // 임베딩 표는 올리지 않고 필요한 행만 파일에서 읽습니다.
-        let mut x = self.spec.file.gather_rows("token_embd.weight", ids, &device)?;
+        let x = self.spec.file.gather_rows("token_embd.weight", ids, &device)?;
         let gdn = gdn_config(&self.cfg);
         let ctx = Ctx {
             rope: Rope::new(t, self.cfg.rope_dim, self.cfg.rope_theta, &device)?,
@@ -555,7 +655,105 @@ impl ZoroModel {
             gdn_native: gdn_on_device(&device, &gdn),
             gdn,
         };
+        self.run_prefill_blocks(&mut res, &ctx, x)
+    }
 
+    /// 0-Generation 멀티모달 프리필 (Gate 3 포인터 판단 전용): 640 MB 임베딩 표(`lm_head`)를 올리지 않고
+    /// ① `Group::Vision` 적재 → 이미지 토큰 CPU 추출 및 해제 → ② CPU 오디오 소프트 토큰 준비 → ③ 텍스트 블록 + `mrope` 1회 프리필 순서로 실행합니다.
+    pub fn hidden_states_multimodal(
+        &self,
+        ids: &[u32],
+        vision: Option<(&vision::VisionImage, ImageSlot)>,
+        audio: Option<(&Tensor, AudioSlot)>,
+    ) -> Result<Tensor> {
+        let vision_cpu = if let Some((img, v_slot)) = vision {
+            let cfg = self.vision_config()?;
+            if img.n_tokens(cfg.merge) != v_slot.tokens() || (img.grid_h / cfg.merge, img.grid_w / cfg.merge) != (v_slot.rows, v_slot.cols) {
+                bail!(
+                    "이미지 토큰 격자 {} × {} 가 자리 {} × {} 와 다릅니다",
+                    img.grid_h / cfg.merge,
+                    img.grid_w / cfg.merge,
+                    v_slot.rows,
+                    v_slot.cols
+                );
+            }
+            let mut res = self.residency.lock().unwrap_or_else(|p| p.into_inner());
+            let handles = res.enter(&self.spec, &Phase::new("zoro:비전", [Group::Vision]))?;
+            let device = res.device().clone();
+            Some((vision::encode(&cfg, &handles[0], img, &device)?.to_device(&Device::Cpu)?, v_slot))
+        } else {
+            None
+        };
+        self.hidden_states_preencoded(ids, vision_cpu.as_ref().map(|(t, s)| (t, *s)), audio)
+    }
+
+    /// 이미 CPU 에 추출된 비전 · 오디오 소프트 토큰으로 `lm_head` 없이 1회 프리필 은닉 상태 `[T, hidden]` 을 구합니다.
+    pub fn hidden_states_preencoded(
+        &self,
+        ids: &[u32],
+        vision: Option<(&Tensor, ImageSlot)>,
+        audio: Option<(&Tensor, AudioSlot)>,
+    ) -> Result<Tensor> {
+        self.check_ids(ids)?;
+        if ids.len() > MAX_TOKENS {
+            bail!("토큰 {}개는 한 번에 처리할 수 있는 {MAX_TOKENS}개를 넘습니다", ids.len());
+        }
+        let v_slot = vision.map(|(_, s)| s);
+        let a_slot = audio.map(|(_, s)| s);
+        if let Some((vt, vs)) = vision {
+            if vt.dims() != [vs.tokens(), self.cfg.hidden] {
+                bail!("비전 소프트 토큰 모양 {:?} != [{}, {}]", vt.dims(), vs.tokens(), self.cfg.hidden);
+            }
+        }
+        if let Some((at_t, as_slot)) = audio {
+            if at_t.dims() != [as_slot.tokens, self.cfg.hidden] {
+                bail!("오디오 소프트 토큰 모양 {:?} != [{}, {}]", at_t.dims(), as_slot.tokens, self.cfg.hidden);
+            }
+        }
+        let t = ids.len();
+        let (pos, _) = multimodal_positions(t, v_slot, a_slot)?;
+
+        let mut spans: Vec<(usize, usize, &Tensor)> = Vec::new();
+        if let Some((vt, vs)) = vision {
+            spans.push((vs.at, vs.tokens(), vt));
+        }
+        if let Some((at_t, as_slot)) = audio {
+            spans.push((as_slot.at, as_slot.tokens, at_t));
+        }
+        spans.sort_by_key(|s| s.0);
+
+        let mut res = self.residency.lock().unwrap_or_else(|p| p.into_inner());
+        let device = res.device().clone();
+        let mut parts: Vec<Tensor> = Vec::new();
+        let mut cursor = 0usize;
+        for (at, len, tensor) in spans {
+            if cursor < at {
+                parts.push(self.spec.file.gather_rows("token_embd.weight", &ids[cursor..at], &device)?);
+            }
+            parts.push(tensor.to_dtype(DType::F32)?.to_device(&device)?);
+            cursor = at + len;
+        }
+        if cursor < t {
+            parts.push(self.spec.file.gather_rows("token_embd.weight", &ids[cursor..], &device)?);
+        }
+        let x = if parts.len() == 1 {
+            parts.into_iter().next().unwrap()
+        } else {
+            Tensor::cat(&parts, 0)?
+        };
+
+        let gdn = gdn_config(&self.cfg);
+        let ctx = Ctx {
+            rope: mrope(&pos, self.cfg.rope_dim, self.cfg.rope_theta, self.cfg.rope_sections, &device)?,
+            masks: Masks::Whole(Causal::new(t, ATTN_QUERY_CHUNK, &device)?),
+            gdn_native: gdn_on_device(&device, &gdn),
+            gdn,
+        };
+        Ok(self.run_prefill_blocks(&mut res, &ctx, x)?.1)
+    }
+
+    fn run_prefill_blocks(&self, res: &mut Residency, ctx: &Ctx, mut x: Tensor) -> Result<(Tensor, Tensor)> {
+        let t = x.dim(0)?;
         let profile = profile_enabled();
         let mut spent = [std::time::Duration::ZERO; 3]; // 선형 주의 층 · 전체 주의 층 · 기타(적재 포함)
         let started = std::time::Instant::now();
@@ -568,7 +766,7 @@ impl ZoroModel {
                     Group::Blocks { start, end } => {
                         for i in start as usize..end as usize {
                             let t0 = std::time::Instant::now();
-                            x = self.layer(&ctx, l, i, x, None)?.0;
+                            x = self.layer(ctx, l, i, x, None)?.0;
                             if layer_trace_enabled() {
                                 // 진단: 층 출력의 체크섬. 두 번의 실행을 비교해 처음 달라지는 층을 찾습니다.
                                 let v = x.flatten_all()?.to_device(&Device::Cpu)?.to_vec1::<f32>()?;
@@ -919,13 +1117,70 @@ impl ZoroModel {
         })
     }
 
+    /// 교정·증류 전용: 지정한 경계 층들의 `(x + down)`(해당 층 highway 적용 전)과 최종 `output_norm` 후 은닉 상태를 CPU 로 돌려줍니다.
+    pub fn forward_trace_boundaries(&self, ids: &[u32], boundaries: &[usize]) -> Result<(HashMap<usize, Tensor>, Tensor)> {
+        self.check_ids(ids)?;
+        if ids.len() > MAX_TOKENS {
+            bail!("토큰 {}개는 한 번에 처리할 수 있는 {MAX_TOKENS}개를 넘습니다", ids.len());
+        }
+        let mut res = self.residency.lock().unwrap_or_else(|p| p.into_inner());
+        let device = res.device().clone();
+        let t = ids.len();
+        let mut x = self.spec.file.gather_rows("token_embd.weight", ids, &device)?;
+        let gdn = gdn_config(&self.cfg);
+        let ctx = Ctx {
+            rope: Rope::new(t, self.cfg.rope_dim, self.cfg.rope_theta, &device)?,
+            masks: Masks::Whole(Causal::new(t, ATTN_QUERY_CHUNK, &device)?),
+            gdn_native: gdn_on_device(&device, &gdn),
+            gdn,
+        };
+        let mut captured = HashMap::new();
+        let mut final_norm = None;
+        for phase in &self.plan {
+            let loaded = res.enter(&self.spec, phase)?;
+            for l in &loaded {
+                match l.group() {
+                    Group::Blocks { start, end } => {
+                        for i in start as usize..end as usize {
+                            let p = |s: &str| format!("blk.{i}.{s}");
+                            let eps = self.cfg.rms_eps;
+                            let h = rms_norm(&x, l.dense(&p("attn_norm.weight"))?, eps)?;
+                            let (mix, _) = match self.cfg.kind(i) {
+                                LayerKind::LinearAttention => self.linear_attention(&ctx, l, i, &h, None)?,
+                                LayerKind::FullAttention => self.full_attention(&ctx, l, i, &h, None)?,
+                            };
+                            let (x_mid, h_ffn) = residual_rms_norm_inplace(x, &mix, l.dense(&p("post_attention_norm.weight"))?, eps)?;
+                            let act = l.fused_gate_up_silu(&p("ffn_gate.weight"), &p("ffn_up.weight"), &h_ffn)?;
+                            let down = l.linear(&p("ffn_down.weight"), &act)?;
+                            let x_after = (x_mid + down)?;
+                            if boundaries.contains(&i) {
+                                captured.insert(i, x_after.to_device(&Device::Cpu)?);
+                            }
+                            x = if l.has(&p("bonsai_highway.down")) {
+                                let hw_h = candle_nn::ops::silu(&l.linear(&p("bonsai_highway.down"), &x_after)?)?;
+                                (x_after + l.linear(&p("bonsai_highway.up"), &hw_h)?)?
+                            } else {
+                                x_after
+                            };
+                        }
+                    }
+                    Group::Output => {
+                        final_norm = Some(rms_norm(&x, l.dense("output_norm.weight")?, self.cfg.rms_eps)?.to_device(&Device::Cpu)?);
+                    }
+                    other => bail!("zoro 단계에 예상하지 못한 묶음: {other}"),
+                }
+            }
+        }
+        Ok((captured, final_norm.ok_or_else(|| anyhow!("단계 계획에 출력 정규화가 없습니다"))?))
+    }
+
     fn layer(&self, ctx: &Ctx, w: &Loaded, i: usize, x: Tensor, read: Option<LayerRead<'_>>) -> Result<(Tensor, Option<PendingLayer>)> {
         let (x, down, pending) = self.layer_step(ctx, w, i, x, None, read)?;
         Ok(((x + down)?, pending))
     }
 
     /// 🌟 [SPD-08] 직전 층의 FFN 잔차(`pending_down`)를 이번 층 `attn_norm` 과 인플레이스 융합하여
-    /// 층 경계 커널 발사를 2회 → 1회로 줄입니다.
+    /// 층 경계 커널 발사를 2회 → 1회로 줄입니다. 경계 `bonsai_highway` 가 있으면 후속 잔차로 이어줍니다.
     fn layer_step(
         &self,
         ctx: &Ctx,
@@ -956,6 +1211,12 @@ impl ZoroModel {
         let (x, h) = residual_rms_norm_inplace(x, &mix, w.dense(&p("post_attention_norm.weight"))?, eps)?;
         let act = w.fused_gate_up_silu(&p("ffn_gate.weight"), &p("ffn_up.weight"), &h)?;
         let down = w.linear(&p("ffn_down.weight"), &act)?;
+        if w.has(&p("bonsai_highway.down")) {
+            let x_after = (x + down)?;
+            let hw_h = candle_nn::ops::silu(&w.linear(&p("bonsai_highway.down"), &x_after)?)?;
+            let hw_delta = w.linear(&p("bonsai_highway.up"), &hw_h)?;
+            return Ok((x_after, hw_delta, pending));
+        }
         Ok((x, down, pending))
     }
 
@@ -1139,7 +1400,7 @@ pub fn check_text_matches_scalar_reference() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zoro_runtime::residency::{Action, Residency};
+    use zoro_runtime::residency::{estimate_group_bytes, Action, Residency};
     use zoro_runtime::weights::testing::{write_gguf, TempDir};
     use crate::zoro::reference::MiniZoro;
     use candle_core::quantized::gguf_file::Value;
@@ -1811,11 +2072,97 @@ mod tests {
     }
 
     #[test]
+    fn multimodal_prefill_releases_vision_skips_embedding_table_and_sets_mrope_positions() -> Result<()> {
+        let dir = TempDir::new("zm-mm-prefill");
+        let res = cpu_residency();
+        let m = vision_model(&dir, res.clone());
+        let image = tiny_image();
+        // Text (2) + Vision (4 in 2x2 grid) + Audio (3 sequential) + Text (2) = 11 tokens
+        let v_slot = ImageSlot { at: 2, rows: 2, cols: 2 };
+        let a_slot = AudioSlot { at: 6, tokens: 3 };
+        let ids = [5u32, 17, 7, 7, 7, 7, 8, 8, 8, 42, 120];
+        let (pos, delta) = multimodal_positions(ids.len(), Some(v_slot), Some(a_slot))?;
+        assert_eq!(&pos[..2], &[[0; 3], [1; 3]]);
+        assert_eq!(pos[2], [2, 2, 2]);
+        assert_eq!(pos[5], [2, 3, 3]);
+        // Next after 2 + max(2,2) = 4
+        assert_eq!(&pos[6..9], &[[4; 3], [5; 3], [6; 3]]);
+        assert_eq!(&pos[9..], &[[7; 3], [8; 3]]);
+        assert_eq!(ids.len() as i64 + delta, 9);
+
+        let audio = Tensor::from_vec(zoro_runtime::verify::det_normal(3 * 64, 41), (3, 64), &Device::Cpu)?;
+        let h = m.hidden_states_multimodal(&ids, Some((&image, v_slot)), Some((&audio, a_slot)))?;
+        assert_eq!(h.dims(), &[11, 64]);
+
+        let log: Vec<(Action, Group)> = res.lock().unwrap().history().iter().map(|t| (t.action, t.group)).collect();
+        let v_up = log.iter().position(|e| *e == (Action::Load, Group::Vision)).unwrap();
+        let v_dn = log.iter().position(|e| *e == (Action::Release, Group::Vision)).unwrap();
+        let b_up = log.iter().position(|e| matches!(e, (Action::Load, Group::Blocks { .. }))).unwrap();
+        assert!(v_up < v_dn && v_dn < b_up, "{log:?}");
+        assert!(!log.iter().any(|(_, g)| *g == Group::Embedding || *g == Group::Head), "0-generation 프리필은 lm_head 를 올리지 않습니다: {log:?}");
+
+        // Overlapping slots are rejected
+        assert!(multimodal_positions(11, Some(ImageSlot { at: 2, rows: 2, cols: 2 }), Some(AudioSlot { at: 5, tokens: 2 })).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn rows_to_host_refuses_broken_numbers() {
         let ok = Tensor::from_vec(vec![1f32, 2.0, 3.0, 4.0], (2, 2), &Device::Cpu).unwrap();
         assert_eq!(rows_to_host(&ok, &[1, 0]).unwrap(), vec![vec![3.0, 4.0], vec![1.0, 2.0]]);
         let bad = Tensor::from_vec(vec![1f32, f32::NAN, 3.0, 4.0], (2, 2), &Device::Cpu).unwrap();
         assert!(rows_to_host(&bad, &[0]).is_err());
         assert!(rows_to_host(&bad, &[1]).is_ok(), "고른 행에만 NaN 이 없으면 통과");
+    }
+
+    #[test]
+    fn bonsai_sidecar_and_highway_match_across_prefill_step_and_trace() -> Result<()> {
+        use zoro_runtime::bonsai::{encode_matrix_stage0, write_safetensors_raw, BonsaiSidecar, RawStEntry};
+        let dir = TempDir::new("zm-bonsai");
+        let mini = MiniZoro::new();
+        let file = mini.write(&dir, false)?;
+        let (rows, cols, r) = (128usize, 64usize, 4usize);
+        // Zero highways check identity; non-zero highways test prefill == decode step == forward_trace_boundaries.
+        // MiniZoro hidden=64 (not 128), so keep blk.0.ffn_down in GGUF and attach highway blk.1.bonsai_highway.{down,up}.
+        let mut down_bytes = Vec::with_capacity(8 * 64 * 2);
+        let mut up_bytes = Vec::with_capacity(64 * 8 * 2);
+        for v in zoro_runtime::verify::det_normal(8 * 64, 511) {
+            down_bytes.extend_from_slice(&half::bf16::from_f32(v * 0.25).to_bits().to_le_bytes());
+        }
+        for v in zoro_runtime::verify::det_normal(64 * 8, 512) {
+            up_bytes.extend_from_slice(&half::bf16::from_f32(v * 0.25).to_bits().to_le_bytes());
+        }
+        let sc_path = dir.0.join("mini-sidecar-bf16.safetensors");
+        // Verify write_safetensors_raw + highway loading (ensure encode_matrix_stage0 isn't dead-code either)
+        let dummy_w = zoro_runtime::verify::det_normal(128 * 128, 513);
+        let _enc = encode_matrix_stage0(&dummy_w, rows, 128, "blk.1.dummy.weight", None, r)?;
+        let _ = cols;
+        write_safetensors_raw(
+            &sc_path,
+            &[
+                RawStEntry { name: "blk.1.bonsai_highway.down", dtype: "BF16", shape: vec![8, 64], bytes: &down_bytes },
+                RawStEntry { name: "blk.1.bonsai_highway.up", dtype: "BF16", shape: vec![64, 8], bytes: &up_bytes },
+            ],
+        )?;
+        let sc = Arc::new(BonsaiSidecar::open(&sc_path)?);
+        let res = cpu_residency();
+        let m_base = ZoroModel::new(Arc::clone(&file), cpu_residency(), StreamMode::Resident)?;
+        let m_hw = ZoroModel::new_with_sidecar(file, Some(sc), res.clone(), StreamMode::Resident)?;
+
+        let base_h = run(&m_base, &IDS);
+        let prefill_h = run(&m_hw, &IDS);
+        assert!(rel(&prefill_h, &base_h) > 1e-3, "non-zero highway must affect output");
+
+        let w = res.lock().unwrap().enter(m_hw.spec(), &m_hw.generation_phase())?;
+        let mut st = m_hw.new_state();
+        let step_h = m_hw.advance(&w[0], &w[1], &Device::Cpu, &mut st, &IDS)?.flatten_all()?.to_vec1::<f32>()?;
+        drop(w);
+        assert!(rel(&step_h, &prefill_h) < 1e-4, "step vs prefill highway mismatch");
+
+        let (traced, trace_final) = m_hw.forward_trace_boundaries(&IDS, &[1, 2])?;
+        assert!(traced.contains_key(&1) && traced.contains_key(&2));
+        let trace_vec = trace_final.flatten_all()?.to_vec1::<f32>()?;
+        assert!(rel(&trace_vec, &prefill_h) < 1e-4, "trace final mismatch");
+        Ok(())
     }
 }

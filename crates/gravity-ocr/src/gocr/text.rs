@@ -256,6 +256,45 @@ impl Decoder<'_> {
         Ok((h, PendingKv { layers, n }))
     }
 
+    pub fn forward_trace_boundaries(&self, cache: &KvCache, x: &Tensor, pos: &[Pos], mode: AttnMode, boundaries: &[usize]) -> Result<(std::collections::HashMap<usize, Tensor>, Tensor)> {
+        let (cos, sin) = rope_tables(self.cfg, pos, x.device())?;
+        let n = x.dim(0)?;
+        let mask = StepMask::new(mode, n, self.cfg.n_heads / self.cfg.n_kv_heads, x.device())?;
+        let mut h = x.clone();
+        let mut captured = std::collections::HashMap::new();
+        for i in 0..self.cfg.n_layers {
+            let w = self.blocks;
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let eps = self.cfg.rms_eps;
+            let h_attn = rms_norm(&h, w.dense(&p("attn_norm.weight"))?, eps)?;
+            let (a, _) = self.attention(&cache.layers[i], i, &h_attn, &cos, &sin, &mask)?;
+            let a = rms_norm(&a, w.dense(&p("post_attn_norm.weight"))?, eps)?;
+            let (x_mid, h_mlp) = residual_rms_norm_inplace(h, &a, w.dense(&p("ffn_norm.weight"))?, eps)?;
+            let gu = w.linear(&p("ffn_gate_up.weight"), &h_mlp)?;
+            let ffn = self.cfg.ffn;
+            let gate = gu.narrow(1, 0, ffn)?;
+            let up = gu.narrow(1, ffn, ffn)?;
+            let m = w.linear(&p("ffn_down.weight"), &zoro_runtime::attention::silu_mul(&gate, &up)?)?;
+            let m = rms_norm(&m, w.dense(&p("post_ffn_norm.weight"))?, eps)?;
+            let x_after = (x_mid + m)?;
+            if boundaries.contains(&i) {
+                captured.insert(i, x_after.to_device(&Device::Cpu)?);
+            }
+            h = if w.has(&p("bonsai_highway.down")) {
+                let hw_h = candle_nn::ops::silu(&w.linear(&p("bonsai_highway.down"), &x_after)?)?;
+                (x_after + w.linear(&p("bonsai_highway.up"), &hw_h)?)?
+            } else {
+                x_after
+            };
+        }
+        Ok((captured, self.normed(&h)?.to_device(&Device::Cpu)?))
+    }
+
+    /// 정규화된 최종 은닉 상태를 반환합니다 (교정/로짓 추출용).
+    pub fn normed_hidden(&self, h: &Tensor) -> Result<Tensor> {
+        self.normed(h)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn layer(
         &self,
@@ -293,6 +332,12 @@ impl Decoder<'_> {
         let t = profile::lap(3, t, &m);
         let m = rms_norm(&m, w.dense(&p("post_ffn_norm.weight"))?, eps)?;
         profile::lap(4, t, &m);
+        if w.has(&p("bonsai_highway.down")) {
+            let x_after = (x + m)?;
+            let hw_h = candle_nn::ops::silu(&w.linear(&p("bonsai_highway.down"), &x_after)?)?;
+            let hw_delta = w.linear(&p("bonsai_highway.up"), &hw_h)?;
+            return Ok((x_after, hw_delta, kv));
+        }
         Ok((x, m, kv))
     }
 
@@ -742,6 +787,69 @@ mod tests {
         };
         assert_eq!(diff(AttnMode::Causal)?, 0.0, "인과 모드의 첫 토큰은 뒤 토큰을 보지 않습니다");
         assert!(diff(AttnMode::Block)? > 1e-4, "블록 모드의 첫 토큰은 뒤 토큰을 봅니다");
+        Ok(())
+    }
+
+    #[test]
+    fn bonsai_highway_and_trace_match_in_decoder() -> Result<()> {
+        use zoro_runtime::bonsai::{write_safetensors_raw, BonsaiSidecar, RawStEntry};
+        let m = mini();
+        let dir = TempDir::new("gocr-bonsai-hw");
+        let gpath = dir.0.join("mini.gguf");
+        let (d, ffn, hq, hk) = (m.cfg.hidden, m.cfg.ffn, m.cfg.n_heads * m.cfg.head_dim, m.cfg.n_kv_heads * m.cfg.head_dim);
+        let mut t: Vec<(String, Tensor, GgmlDType)> = Vec::new();
+        let mut seed = 40u64;
+        let mut add = |name: String, shape: Vec<usize>, gain: f32| {
+            seed += 1;
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = det_normal(n, seed).into_iter().map(|x| x * gain).collect();
+            t.push((name, Tensor::from_vec(v, shape, &Device::Cpu).unwrap(), GgmlDType::F32));
+        };
+        for i in 0..m.cfg.n_layers {
+            for n in ["attn_norm", "post_attn_norm", "ffn_norm", "post_ffn_norm"] {
+                add(format!("blk.{i}.{n}.weight"), vec![d], 0.5);
+            }
+            add(format!("blk.{i}.attn_q.weight"), vec![hq, d], 0.2);
+            add(format!("blk.{i}.attn_k.weight"), vec![hk, d], 0.2);
+            add(format!("blk.{i}.attn_v.weight"), vec![hk, d], 0.2);
+            add(format!("blk.{i}.attn_output.weight"), vec![d, hq], 0.2);
+            add(format!("blk.{i}.ffn_gate_up.weight"), vec![2 * ffn, d], 0.2);
+            add(format!("blk.{i}.ffn_down.weight"), vec![d, ffn], 0.2);
+        }
+        add("output_norm.weight".into(), vec![d], 0.5);
+        add("output.weight".into(), vec![m.cfg.vocab, d], 0.2);
+        write_gguf(&gpath, &[("general.architecture", Value::String("gocr".into()))], &t)?;
+
+        let mut down_b = Vec::with_capacity(4 * d * 2);
+        let mut up_b = Vec::with_capacity(d * 4 * 2);
+        for v in det_normal(4 * d, 901) {
+            down_b.extend_from_slice(&half::bf16::from_f32(v * 0.25).to_bits().to_le_bytes());
+        }
+        for v in det_normal(d * 4, 902) {
+            up_b.extend_from_slice(&half::bf16::from_f32(v * 0.25).to_bits().to_le_bytes());
+        }
+        let sc_path = dir.0.join("mini-sidecar-bf16.safetensors");
+        write_safetensors_raw(
+            &sc_path,
+            &[
+                RawStEntry { name: "blk.0.bonsai_highway.down", dtype: "BF16", shape: vec![4, d], bytes: &down_b },
+                RawStEntry { name: "blk.0.bonsai_highway.up", dtype: "BF16", shape: vec![d, 4], bytes: &up_b },
+            ],
+        )?;
+        let spec = ModelSpec::new(ModelId::Gocr, Arc::new(WeightFile::open(&gpath)?))
+            .with_sidecar(Arc::new(BonsaiSidecar::open(&sc_path)?));
+        let mut res = Residency::new(Device::Cpu, Budget::unlimited());
+        let h = res.enter(&spec, &Phase::new("언어", [Group::blocks(0..m.cfg.n_layers), Group::Output]))?;
+        let dec = Decoder { cfg: &m.cfg, blocks: &h[0], output: &h[1], head: None };
+        let x = m.embed(6, 77);
+        let pos: Vec<Pos> = (0..6).map(|i| [i as u32; 3]).collect();
+        let (fwd_h, _) = dec.forward(&KvCache::new(m.cfg.n_layers), &x, &pos, AttnMode::Causal)?;
+        let fwd_norm = dec.normed_hidden(&fwd_h)?;
+        let (traced, trace_norm) = dec.forward_trace_boundaries(&KvCache::new(m.cfg.n_layers), &x, &pos, AttnMode::Causal, &[0])?;
+        assert!(traced.contains_key(&0));
+        let base_norm = m.dec().normed_hidden(&m.dec().forward(&KvCache::new(m.cfg.n_layers), &x, &pos, AttnMode::Causal)?.0)?;
+        assert!(rel_err(&fwd_norm, &base_norm)? > 1e-4);
+        assert!(rel_err(&trace_norm, &fwd_norm)? < 1e-5);
         Ok(())
     }
 }

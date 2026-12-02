@@ -142,16 +142,19 @@ impl Group {
         match *self {
             Self::Embedding => ["token_embd.weight"].iter().filter(|n| file.has(n)).map(|n| n.to_string()).collect(),
             Self::Output => {
+                // Zoro ties token_embd/lm_head via Group::Head or Group::Embedding even if output.weight is also present.
+                let is_zoro = file.meta_str("general.architecture").is_ok_and(|a| a == "zoro");
                 let projection = if file.has(HEAD_VIEW) { HEAD_VIEW } else { "output.weight" };
                 let mut names = vec!["output_norm.weight".to_string()];
-                if file.has("output.weight") {
+                if file.has("output.weight") && !is_zoro {
                     names.push(projection.to_string());
                 }
                 names.retain(|n| file.has(n));
                 names
             }
             Self::Head => {
-                if file.has(HEAD_VIEW) && !file.has("output.weight") {
+                let is_zoro = file.meta_str("general.architecture").is_ok_and(|a| a == "zoro");
+                if file.has(HEAD_VIEW) && (is_zoro || !file.has("output.weight")) {
                     vec![HEAD_VIEW.to_string()]
                 } else {
                     Vec::new()
@@ -189,6 +192,8 @@ impl fmt::Display for Group {
 pub enum Weight {
     /// 양자화 선형 가중치 (y = x Wᵀ)
     Quant(QMatMul),
+    /// Ternary Bonsai `Q2_0_G128` + Hadamard + 선택적 pre-rotation `BF16` 구제 사이드카
+    Bonsai(super::bonsai::BonsaiWeight),
     /// 일반 텐서 (정규화·컨볼루션·양자화하지 않은 선형 가중치 …)
     Dense(Tensor),
 }
@@ -240,7 +245,7 @@ impl Loaded {
     pub fn dense(&self, name: &str) -> Result<&Tensor> {
         match self.get(name)? {
             Weight::Dense(t) => Ok(t),
-            Weight::Quant(_) => bail!("{name} 은 양자화 가중치라 일반 텐서로 쓸 수 없습니다"),
+            Weight::Quant(_) | Weight::Bonsai(_) => bail!("{name} 은 양자화 가중치라 일반 텐서로 쓸 수 없습니다"),
         }
     }
 
@@ -249,11 +254,15 @@ impl Loaded {
         if imatrix::on() {
             imatrix::record(name, x)?;
         }
+        if calib_inputs::on() {
+            calib_inputs::record(name, x)?;
+        }
         match self.get(name)? {
             // CUDA · Metal 의 기본 곱은 활성값 정밀도를 낮추거나 호스트로 풀 수 있습니다.
             // candle@881b3c8 의 Metal 네이티브 Q8 `forward_exact` 와 CUDA 정확한 곱을 함께 씁니다.
             Weight::Quant(m) if x.device().is_cuda() || x.device().is_metal() => Ok(m.forward_exact(x)?),
             Weight::Quant(m) => Ok(m.forward(x)?),
+            Weight::Bonsai(bw) => bw.forward(x),
             Weight::Dense(w) if w.rank() == 2 => dense_linear(x, w),
             Weight::Dense(w) => bail!("{name}: 선형 가중치가 아닙니다 (모양 {:?})", w.dims()),
         }
@@ -264,6 +273,7 @@ impl Loaded {
     /// 중간 `[M, I]` 텐서를 HBM 에 쓰지 않고 커널 1회로 계산합니다. 그 외는 기존 경로로 폴백합니다.
     pub fn fused_gate_up_silu(&self, gate_name: &str, up_name: &str, x: &Tensor) -> Result<Tensor> {
         if !imatrix::on()
+            && !calib_inputs::on()
             && (x.device().is_cuda() || x.device().is_rocm())
             && matches!(x.dtype(), DType::F16 | DType::BF16 | DType::F32)
         {
@@ -339,6 +349,134 @@ pub mod imatrix {
     }
 }
 
+/// Stage 1 보정용 선형 계층 입력 활성 `[rows, cols]` (`F16` 비트) 수집 스위치.
+/// 활성화된 동안 [`Loaded::linear`] 가 텐서별 최대 `max_rows` 개 행을 저수지 표집으로 보관한다.
+pub mod calib_inputs {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use candle_core::{DType, Result, Tensor};
+
+    static ON: AtomicBool = AtomicBool::new(false);
+
+    struct State {
+        filters: Vec<String>,
+        max_rows: usize,
+        rng: u64,
+        /// `name -> (cols, total_seen, f16_bits)`
+        data: HashMap<String, (usize, usize, Vec<u16>)>,
+    }
+
+    static STORE: OnceLock<Mutex<Option<State>>> = OnceLock::new();
+
+    fn store() -> &'static Mutex<Option<State>> {
+        STORE.get_or_init(|| Mutex::new(None))
+    }
+
+    #[inline]
+    pub fn on() -> bool {
+        ON.load(Ordering::Relaxed)
+    }
+
+    /// 입력 수집 시작. `filters` 가 비어 있으면 모든 선형 계층을 기록하고,
+    /// 비어 있지 않으면 이름이 부분 문자열 중 하나와 일치할 때만 기록한다.
+    pub fn start(filters: &[&str], max_rows: usize) {
+        let mut g = store().lock().expect("calib_inputs lock");
+        *g = Some(State {
+            filters: filters.iter().map(|s| (*s).to_string()).collect(),
+            max_rows: max_rows.max(1),
+            rng: 0x9E37_79B9_7F4A_7C15,
+            data: HashMap::new(),
+        });
+        ON.store(true, Ordering::SeqCst);
+    }
+
+    /// 수집 종료 및 `name -> (rows, cols, f16_bits)` 반환.
+    pub fn stop() -> HashMap<String, (usize, usize, Vec<u16>)> {
+        ON.store(false, Ordering::SeqCst);
+        let mut g = store().lock().expect("calib_inputs lock");
+        let Some(state) = g.take() else {
+            return HashMap::new();
+        };
+        state
+            .data
+            .into_iter()
+            .filter_map(|(k, (cols, _seen, bits))| {
+                (cols > 0 && bits.len() >= cols).then_some((k, (bits.len() / cols, cols, bits)))
+            })
+            .collect()
+    }
+
+    pub(crate) fn record(name: &str, x: &Tensor) -> Result<()> {
+        let dims = x.dims();
+        if dims.len() < 2 {
+            return Ok(());
+        }
+        let cols = dims[dims.len() - 1];
+        let rows: usize = dims[..dims.len() - 1].iter().product();
+        if cols == 0 || rows == 0 {
+            return Ok(());
+        }
+        {
+            let g = store().lock().expect("calib_inputs lock");
+            let Some(st) = g.as_ref() else {
+                return Ok(());
+            };
+            if !st.filters.is_empty() && !st.filters.iter().any(|f| name.contains(f.as_str())) {
+                return Ok(());
+            }
+        }
+
+        let flat = x.reshape((rows, cols))?;
+        let sampled = if rows > 32 {
+            let idx: Vec<u32> = (0..32).map(|i| ((i * rows) / 32) as u32).collect();
+            let idx_t = Tensor::new(idx.as_slice(), x.device())?;
+            flat.index_select(&idx_t, 0)?
+        } else {
+            flat
+        };
+        let host = sampled.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+
+        let mut g = store().lock().expect("calib_inputs lock");
+        let Some(st) = g.as_mut() else {
+            return Ok(());
+        };
+        let cap = st.max_rows;
+        let mut rng = st.rng;
+        let entry = st.data.entry(name.to_string()).or_insert_with(|| (cols, 0, Vec::new()));
+        if entry.0 != cols {
+            return Ok(());
+        }
+        for row in host {
+            if row.len() != cols || !row.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let seen = entry.1;
+            entry.1 += 1;
+            let dst_row = if entry.2.len() < cap * cols {
+                let idx = entry.2.len() / cols;
+                entry.2.resize((idx + 1) * cols, 0);
+                Some(idx)
+            } else {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let j = (rng as usize) % (seen + 1);
+                (j < cap).then_some(j)
+            };
+            if let Some(r) = dst_row {
+                let dst = &mut entry.2[r * cols..(r + 1) * cols];
+                for (d, &v) in dst.iter_mut().zip(&row) {
+                    *d = zoro_cpu_kernels::bonsai::f32_to_f16_bits(v.clamp(-65504.0, 65504.0));
+                }
+            }
+        }
+        st.rng = rng;
+        Ok(())
+    }
+}
+
 /// `y = x Wᵀ` (일반 가중치). `x` 는 `[…, 열]` 이고, 행렬곱만 가중치의 dtype 으로 합니다.
 pub fn dense_linear(x: &Tensor, w: &Tensor) -> Result<Tensor> {
     let mut dims = x.dims().to_vec();
@@ -408,6 +546,8 @@ pub struct ModelSpec {
     pub file: Arc<WeightFile>,
     /// 비전 타워를 따로 둔 파일 (`mmproj-*.gguf`). 없으면 비전 타워도 `file` 에 있습니다.
     pub mmproj: Option<Arc<WeightFile>>,
+    /// Ternary Bonsai `Q2_0_G128` + `BF16` 구제 · 경계 하이웨이 보조 파일 (`*-sidecar-bf16.safetensors`).
+    pub sidecar: Option<Arc<super::bonsai::BonsaiSidecar>>,
     pub prepare: Option<Prepare>,
     /// 올릴 때 다시 양자화하는 배분과 그 이름. 이름이 다르면 같은 파일이어도 다른 상주로 칩니다.
     pub requant: Option<(String, Requant)>,
@@ -419,7 +559,26 @@ pub struct ModelSpec {
 
 impl ModelSpec {
     pub fn new(id: ModelId, file: Arc<WeightFile>) -> Self {
-        Self { id, file, mmproj: None, prepare: None, requant: None, imatrix: None, original: None }
+        Self { id, file, mmproj: None, sidecar: None, prepare: None, requant: None, imatrix: None, original: None }
+    }
+
+    /// Ternary Bonsai · BF16 사이드카 파일을 붙입니다 (`active.json` 의 `pyramid.sidecar`).
+    pub fn with_sidecar(mut self, sidecar: Arc<super::bonsai::BonsaiSidecar>) -> Self {
+        self.sidecar = Some(sidecar);
+        self
+    }
+
+    /// 사이드카 파일 경로 (상주 동일성 구분용)
+    pub fn sidecar_path(&self) -> Option<&std::path::Path> {
+        self.sidecar.as_ref().map(|s| s.path())
+    }
+
+    /// 논리적 텐서 모양: 사이드카에 Bonsai 로 저장된 텐서는 원래 `[N, K]` 모양을, 아니면 GGUF 목차를 돌려줍니다.
+    pub fn tensor_dims(&self, name: &str) -> Result<Vec<usize>> {
+        if let Some(dims) = self.sidecar.as_ref().and_then(|s| s.logical_dims(name)) {
+            return Ok(dims);
+        }
+        Ok(self.file.info(name)?.dims)
     }
 
     /// 양자화할 때 이 중요도 행렬로 K 형식의 블록 오차를 가중합니다.
@@ -648,6 +807,7 @@ struct Current {
     file: Arc<WeightFile>,
     /// [`ModelSpec::variant`]
     variant: String,
+    sidecar: Option<std::path::PathBuf>,
     groups: BTreeMap<Group, Arc<Loaded>>,
 }
 
@@ -689,12 +849,15 @@ impl Coexist {
 struct Pinned {
     file: Arc<WeightFile>,
     variant: String,
+    sidecar: Option<std::path::PathBuf>,
     loaded: Arc<Loaded>,
 }
 
 impl Pinned {
     fn serves(&self, spec: &ModelSpec) -> bool {
-        self.file.path() == spec.file.path() && self.variant == spec.variant()
+        self.file.path() == spec.file.path()
+            && self.variant == spec.variant()
+            && self.sidecar.as_deref() == spec.sidecar_path()
     }
 }
 
@@ -884,8 +1047,15 @@ impl Residency {
 
     fn switch_model(&mut self, spec: &ModelSpec, phase: &Phase) -> Result<()> {
         // 같은 모델의 같은 파일이면 이미 올라온 가중치를 그대로 씁니다 (파일을 다시 열어 만든 `WeightFile` 도 같은 파일로 봅니다).
-        // 다시 양자화하는 배분이 다르면 다른 가중치입니다.
-        let same = matches!(&self.current, Some(c) if c.id == spec.id && c.file.path() == spec.file.path() && c.variant == spec.variant());
+        // 다시 양자화하는 배분이나 사이드카가 다르면 다른 가중치입니다.
+        let same = matches!(
+            &self.current,
+            Some(c)
+                if c.id == spec.id
+                    && c.file.path() == spec.file.path()
+                    && c.variant == spec.variant()
+                    && c.sidecar.as_deref() == spec.sidecar_path()
+        );
         if same {
             return Ok(());
         }
@@ -908,7 +1078,13 @@ impl Residency {
         if other_file {
             self.release_pinned()?;
         }
-        self.current = Some(Current { id: spec.id, file: Arc::clone(&spec.file), variant: spec.variant().to_string(), groups });
+        self.current = Some(Current {
+            id: spec.id,
+            file: Arc::clone(&spec.file),
+            variant: spec.variant().to_string(),
+            sidecar: spec.sidecar_path().map(std::path::Path::to_path_buf),
+            groups,
+        });
         self.make_room(spec, phase)
     }
 
@@ -922,7 +1098,15 @@ impl Residency {
         for g in keep {
             if let Some(loaded) = cur.groups.remove(&g) {
                 trace::record(cur.id.name(), "공존 남김", 0.0, json!({ "group": g.to_string(), "bytes": loaded.device_bytes }));
-                self.pinned.insert((cur.id, g), Pinned { file: Arc::clone(&cur.file), variant: cur.variant.clone(), loaded });
+                self.pinned.insert(
+                    (cur.id, g),
+                    Pinned {
+                        file: Arc::clone(&cur.file),
+                        variant: cur.variant.clone(),
+                        sidecar: cur.sidecar.clone(),
+                        loaded,
+                    },
+                );
             }
         }
     }
@@ -1177,14 +1361,48 @@ pub fn estimate_group_bytes(file: &WeightFile, group: Group, device: &Device) ->
     sum_group(file, group, |meta| device_bytes_of(&meta, device))
 }
 
-/// [`estimate_group_bytes`] 에 올릴 때의 다시 양자화([`ModelSpec::with_requant`])를 반영한 값
-fn spec_group_bytes(spec: &ModelSpec, group: Group, device: &Device) -> Result<u64> {
-    sum_group(spec.file_of(group), group, |meta| device_bytes_of(&spec.effective(meta), device))
+/// [`estimate_group_bytes`] 에 올릴 때의 다시 양자화([`ModelSpec::with_requant`]) 및 Bonsai 사이드카를 반영한 값
+pub fn spec_group_bytes(spec: &ModelSpec, group: Group, device: &Device) -> Result<u64> {
+    let file = spec.file_of(group);
+    let names = group.tensor_names(file);
+    let sidecar_bonsai = spec.sidecar.as_ref().map(|s| s.bonsai_bases_in(group)).unwrap_or_default();
+    let sidecar_hw = spec.sidecar.as_ref().map(|s| s.highway_names_in(group)).unwrap_or_default();
+    if names.is_empty() && sidecar_bonsai.is_empty() && sidecar_hw.is_empty() {
+        bail!("{group} 에 해당하는 텐서가 파일에 없습니다");
+    }
+    let mut total = 0u64;
+    for n in &names {
+        if spec.sidecar.as_ref().is_some_and(|s| s.has_bonsai(n)) {
+            continue;
+        }
+        total += device_bytes_of(&spec.effective(file.info(n)?), device);
+    }
+    if let Some(sc) = &spec.sidecar {
+        total += sc.group_bytes(group, device)?.0;
+    }
+    Ok(total)
 }
 
-/// [`estimate_device_heap_bytes`] 에 다시 양자화를 반영한 값
+/// [`estimate_device_heap_bytes`] 에 다시 양자화 및 Bonsai 사이드카를 반영한 값
 fn spec_heap_bytes(spec: &ModelSpec, group: Group, device: &Device) -> Result<u64> {
-    sum_group(spec.file_of(group), group, |meta| heap_bytes_of(&spec.effective(meta), device))
+    let file = spec.file_of(group);
+    let names = group.tensor_names(file);
+    let sidecar_bonsai = spec.sidecar.as_ref().map(|s| s.bonsai_bases_in(group)).unwrap_or_default();
+    let sidecar_hw = spec.sidecar.as_ref().map(|s| s.highway_names_in(group)).unwrap_or_default();
+    if names.is_empty() && sidecar_bonsai.is_empty() && sidecar_hw.is_empty() {
+        bail!("{group} 에 해당하는 텐서가 파일에 없습니다");
+    }
+    let mut total = 0u64;
+    for n in &names {
+        if spec.sidecar.as_ref().is_some_and(|s| s.has_bonsai(n)) {
+            continue;
+        }
+        total += heap_bytes_of(&spec.effective(file.info(n)?), device);
+    }
+    if let Some(sc) = &spec.sidecar {
+        total += sc.group_bytes(group, device)?.1;
+    }
+    Ok(total)
 }
 
 fn sum_group(file: &WeightFile, group: Group, bytes: impl Fn(TensorMeta) -> u64) -> Result<u64> {
@@ -1202,13 +1420,18 @@ fn sum_group(file: &WeightFile, group: Group, bytes: impl Fn(TensorMeta) -> u64)
 fn load_group(spec: &ModelSpec, group: Group, device: &Device) -> Result<Loaded> {
     let file = spec.file_of(group);
     let names = group.tensor_names(file);
-    if names.is_empty() {
+    let sidecar_bonsai = spec.sidecar.as_ref().map(|s| s.bonsai_bases_in(group)).unwrap_or_default();
+    let sidecar_hw = spec.sidecar.as_ref().map(|s| s.highway_names_in(group)).unwrap_or_default();
+    if names.is_empty() && sidecar_bonsai.is_empty() && sidecar_hw.is_empty() {
         bail!("{group} 에 해당하는 텐서가 파일에 없습니다");
     }
     file.warm(names.clone());
-    let mut weights = HashMap::with_capacity(names.len());
+    let mut weights = HashMap::with_capacity(names.len() + sidecar_bonsai.len() + sidecar_hw.len());
     let (mut device_bytes, mut file_bytes) = (0u64, 0u64);
     for name in names {
+        if spec.sidecar.as_ref().is_some_and(|s| s.has_bonsai(&name)) {
+            continue;
+        }
         let stored = file.info(&name)?;
         file_bytes += stored.bytes;
         let meta = spec.effective(stored.clone());
@@ -1239,6 +1462,19 @@ fn load_group(spec: &ModelSpec, group: Group, device: &Device) -> Result<Loaded>
             },
         };
         weights.insert(name, weight);
+    }
+    if let Some(sc) = &spec.sidecar {
+        let sc_bytes = sc.group_bytes(group, device)?.0;
+        device_bytes += sc_bytes;
+        file_bytes += sc_bytes;
+        for base in sidecar_bonsai {
+            let bw = sc.load_bonsai(&base, device)?;
+            weights.insert(base, Weight::Bonsai(bw));
+        }
+        for hname in sidecar_hw {
+            let ht = sc.load_highway(&hname, device)?;
+            weights.insert(hname, Weight::Dense(ht));
+        }
     }
     Ok(Loaded { group, device_bytes, file_bytes, weights })
 }
@@ -1763,5 +1999,74 @@ mod tests {
         assert!(pin.allows(ModelId::Siglip2, Group::Vision));
         assert!(!pin.allows(ModelId::Gocr, Group::Vision), "gocr 비전은 남기지 않습니다");
         assert!(!pin.allows(ModelId::Siglip2, Group::Text));
+    }
+
+    #[test]
+    fn sidecar_bonsai_and_highways_follow_group_residency_and_release() -> Result<()> {
+        use super::super::bonsai::{encode_matrix_stage0, write_safetensors_raw, BonsaiSidecar, RawStEntry};
+        let dir = TempDir::new("res-bonsai");
+        let gpath = dir.0.join("bonsai.gguf");
+        write_gguf(
+            &gpath,
+            &[("general.architecture", Value::String("zoro".into()))],
+            &[
+                ("blk.0.attn_norm.weight".into(), rand(&[128], 1), GgmlDType::F32),
+                ("blk.1.attn_norm.weight".into(), rand(&[128], 2), GgmlDType::F32),
+                ("output_norm.weight".into(), rand(&[128], 3), GgmlDType::F32),
+            ],
+        )?;
+        let w = det_normal(64 * 128, 99);
+        let enc = encode_matrix_stage0(&w, 64, 128, "blk.1.ffn_down.weight", None, 4)?;
+        let spath = dir.0.join("bonsai-sidecar-bf16.safetensors");
+        let hw_d = vec![0u8; 16 * 128 * 2];
+        let hw_u = vec![0u8; 128 * 16 * 2];
+        write_safetensors_raw(
+            &spath,
+            &[
+                RawStEntry { name: "blk.1.ffn_down.weight.bonsai.blocks", dtype: "U8", shape: vec![64, 34], bytes: &enc.blocks },
+                RawStEntry { name: "blk.1.ffn_down.weight.bonsai.sign", dtype: "U8", shape: vec![16], bytes: &enc.sign },
+                RawStEntry { name: "blk.1.ffn_down.weight.bonsai.rescue_a", dtype: "BF16", shape: vec![4, 128], bytes: &enc.rescue_a_bf16 },
+                RawStEntry { name: "blk.1.ffn_down.weight.bonsai.rescue_b", dtype: "BF16", shape: vec![64, 4], bytes: &enc.rescue_b_bf16 },
+                RawStEntry { name: "blk.0.bonsai_highway.down", dtype: "BF16", shape: vec![16, 128], bytes: &hw_d },
+                RawStEntry { name: "blk.0.bonsai_highway.up", dtype: "BF16", shape: vec![128, 16], bytes: &hw_u },
+            ],
+        )?;
+
+        let file = Arc::new(WeightFile::open(&gpath)?);
+        let sc = Arc::new(BonsaiSidecar::open(&spath)?);
+        let spec = ModelSpec::new(ModelId::Zoro, file).with_sidecar(sc);
+        assert_eq!(spec.tensor_dims("blk.1.ffn_down.weight")?, vec![64, 128]);
+        let mut res = Residency::new(Device::Cpu, Budget::unlimited());
+        let h = res.enter(&spec, &phase("p", &[Group::blocks(0..2), Group::Output]))?;
+        assert!(h[0].has("blk.0.bonsai_highway.down"));
+        assert!(h[0].has("blk.1.ffn_down.weight"));
+        let x = rand(&[2, 128], 77);
+        let y = h[0].linear("blk.1.ffn_down.weight", &x)?;
+        assert_eq!(y.dims(), &[2, 64]);
+        drop(h);
+        res.release_all()?;
+        assert_eq!(res.resident_bytes(), 0);
+        assert!(res.resident_groups().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn zoro_with_output_weight_serves_head_view() -> Result<()> {
+        let dir = TempDir::new("res-zoro-out");
+        let path = dir.0.join("zoro-tied.gguf");
+        write_gguf(
+            &path,
+            &[("general.architecture", Value::String("zoro".into()))],
+            &[
+                ("token_embd.weight".into(), rand(&[16, 32], 1), GgmlDType::Q8_0),
+                ("output.weight".into(), rand(&[16, 32], 2), GgmlDType::Q8_0),
+                ("output_norm.weight".into(), rand(&[32], 3), GgmlDType::F32),
+            ],
+        )?;
+        let file = WeightFile::open(&path)?;
+        file.set_row_view(HEAD_VIEW, "token_embd.weight", vec![0, 2, 4])?;
+        assert_eq!(Group::Output.tensor_names(&file), vec!["output_norm.weight".to_string()]);
+        assert_eq!(Group::Head.tensor_names(&file), vec![HEAD_VIEW.to_string()]);
+        Ok(())
     }
 }

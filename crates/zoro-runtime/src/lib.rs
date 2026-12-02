@@ -5,6 +5,7 @@
 
 pub mod accel;
 pub mod attention;
+pub mod bonsai;
 pub mod env;
 pub mod fused_attention;
 pub mod gguf_model;
