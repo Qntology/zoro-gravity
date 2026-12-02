@@ -30,10 +30,11 @@ use zorogravity_core::ai::head;
 use zorogravity_core::ai::jev_head::JevHead;
 use zorogravity_core::ai::pointer::{Backbone, PointerPrompt};
 use zorogravity_core::ai::pyramid::{
-    build, build_nv_with_merge, corpus, domain_corpus, gocr_plan, load_imatrix, nv_tag, zoro_plan, PYRAMID_ENV,
+    build, build_nv_with_options, corpus, domain_corpus, gocr_plan, load_hessian, load_imatrix,
+    nv_tag, save_hessian, save_imatrix, zoro_plan, Imatrix, PYRAMID_ENV,
 };
 use zorogravity_core::ai::residency::{
-    calib_inputs, Budget, Group, Loaded, ModelId, ModelSpec, Phase, Residency,
+    calib_inputs, hessian, imatrix, Budget, Group, Loaded, ModelId, ModelSpec, Phase, Residency,
 };
 use zorogravity_core::ai::speculative::BlockDiffusion;
 use zorogravity_core::ai::tokenizer::token_covering;
@@ -75,6 +76,11 @@ fn positional_args(args: &[String]) -> Vec<String> {
                 | "--sidecar"
                 | "--gguf"
                 | "--crops-dir"
+                | "--hessian"
+                | "--zoro-dir"
+                | "--siglip2-dir"
+                | "--save-vecs"
+                | "--compare-vecs"
         ) {
             skip.insert(i + 1);
         }
@@ -1458,6 +1464,22 @@ fn cosine_f32(a: &[f32], b: &[f32]) -> f64 {
     dot / denom
 }
 
+fn collect_image_paths_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for ent in entries {
+        let p = ent.path();
+        if p.is_dir() {
+            collect_image_paths_rec(&p, out)?;
+        } else if p.extension().is_some_and(|e| {
+            matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp")
+        }) {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
 fn load_or_synth_gocr_images(crops_dir: Option<&Path>, limit: usize) -> Result<Vec<(String, image::RgbImage, String)>> {
     if let Some(dir) = crops_dir {
         let manifest = dir.join("crops.json");
@@ -1478,15 +1500,23 @@ fn load_or_synth_gocr_images(crops_dir: Option<&Path>, limit: usize) -> Result<V
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
-                p.extension().is_some_and(|e| {
-                    matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp")
-                })
+                p.is_file()
+                    && p.extension().is_some_and(|e| {
+                        matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp")
+                    })
             })
             .collect();
+        if paths.is_empty() {
+            collect_image_paths_rec(dir, &mut paths)?;
+        }
         paths.sort();
         let mut out = Vec::new();
         for p in paths.into_iter().take(limit) {
-            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let name = p
+                .strip_prefix(dir)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .to_string();
             let img = image::open(&p)?.to_rgb8();
             out.push((name, img, "Text Recognition:".to_string()));
         }
@@ -1545,7 +1575,7 @@ fn cmd_compress_sidecar(pos: &[String]) -> Result<()> {
 
 fn cmd_build_nv(pos: &[String], all: &[String]) -> Result<()> {
     if pos.len() < 4 {
-        bail!("usage: bonsai_calib build-nv <model_dir> <model_canon> <plan_name> [--imatrix <p>] [--merge-bonsai <bf16_st>] [--out <d>] [--corpus-dir <d>]");
+        bail!("usage: bonsai_calib build-nv <model_dir> <model_canon> <plan_name> [--imatrix <p>] [--hessian <p>] [--merge-bonsai <bf16_st>] [--out <d>] [--corpus-dir <d>]");
     }
     let model_dir = Path::new(&pos[1]);
     let canon = canonical_model(&pos[2]);
@@ -1558,6 +1588,9 @@ fn cmd_build_nv(pos: &[String], all: &[String]) -> Result<()> {
     .with_context(|| format!("unknown plan {plan_name} for {canon}"))?;
     let imatrix = flag_value(all, "--imatrix")
         .map(|p| Ok::<_, anyhow::Error>(Arc::new(load_imatrix(Path::new(&p))?)))
+        .transpose()?;
+    let hessian = flag_value(all, "--hessian")
+        .map(|p| Ok::<_, anyhow::Error>(Arc::new(load_hessian(Path::new(&p))?)))
         .transpose()?;
     let merge_bonsai = flag_value(all, "--merge-bonsai").map(PathBuf::from);
     let out_dir = flag_value(all, "--out").map(PathBuf::from);
@@ -1573,12 +1606,13 @@ fn cmd_build_nv(pos: &[String], all: &[String]) -> Result<()> {
     } else {
         corpus(true)
     };
-    let built = build_nv_with_merge(
+    let built = build_nv_with_options(
         model_dir,
         canon,
         &plan,
         &corp,
         imatrix,
+        hessian,
         merge_bonsai.as_deref(),
         out_dir.as_deref(),
         &mut |msg| println!("{msg}"),
@@ -1867,18 +1901,322 @@ fn cmd_verify_gocr(pos: &[String], all: &[String]) -> Result<()> {
     Ok(())
 }
 
+const CALIB_EXTRA_TEXTS: [&str; 28] = [
+    "Piping & Instrumentation Diagram P&ID-3012-REV4: 6-inch Schedule 40 SS316L process header from V-101 separator to P-205A/B centrifugal charge pumps.",
+    "공정배관계장도 P&ID-4108: 열교환기 E-301 동체측 설계압력 2.4 MPa, 설계온도 320 °C, 안전밸브 PSV-301A 설정압력 2.15 MPa.",
+    "ASME Section VIII Div. 1 shell thickness calculation: t = P*R / (S*E - 0.6*P) + C.A. = 18.42 mm using SA-516 Gr. 70 plate.",
+    "배관 응력 해석 결과 열팽창 앵커 NOZ-204B 에서 허용 모멘트 84% 수준이며 스프링 행거 SH-19 설치가 권장됩니다.",
+    "Transformer Differential Relay 87T pickup curve checked at 0.30 pu slope-1 (25%) and slope-2 (50%), CT ratio 1200:5 A.",
+    "고압 배전반 VCB-104B 절연저항 측정 2,500 MΩ 이상, 접촉저항 18 μΩ으로 IEEE C37.09 기준 만족.",
+    "SELECT tag_id, subsystem, pressure_mpa, temp_c, status FROM plant_telemetry WHERE alarm_level >= 2 ORDER BY updated_at DESC LIMIT 50;",
+    "{\"doc_type\":\"isometric\",\"line_no\":\"150-P-2041-CS1A\",\"spec\":\"CS150\",\"insulation\":\"50mm_MW\",\"test_pressure_mpa\":2.25}",
+    "Emergency shutdown ESD-101 logic table: HI-HI level LSHH-102 OR manual pushbutton HS-101 trips XV-101 within 2.5 seconds.",
+    "정기검사 체크리스트: 플랜지 볼트 체결 토크 420 N·m, 가스켓 재질 Spiral Wound 316L/Graphite, 기밀시험 압력 1.1x MAWP.",
+    "for (int i = 0; i < n; ++i) { acc = fmaf(scale[i], q[i] * x[i], acc); } // fused quantization inner loop",
+    "HVAC Cleanroom AHU-05 HEPA filter differential pressure 310 Pa, airflow 18,400 CMH, relative humidity 45.2% ± 1.5%.",
+    "제2조(비밀유지 의무) 수급인은 본 계약의 이행 과정에서 취득한 발주자의 설계도면, 공정 사양 및 영업비밀을 계약 종료 후 5년간 제3자에게 누설하여서는 아니 된다.",
+    "Patient intake summary: 58yo male presenting with mild dyspnea; SpO2 97% on room air, BP 128/78 mmHg, resting HR 72 bpm, ECG normal sinus rhythm.",
+    "분개장 전기 예시: 차변 원재료 45,000,000원 / 대변 외상매입금 45,000,000원 (부가가치세 4,500,000원 별도, 전자세금계산서 발행 완료).",
+    "Concrete mix design C35/45: water-cement ratio 0.42, slump 150 ± 25 mm, air content 4.5%, 28-day characteristic compressive strength 41.2 MPa.",
+    "풍력발전단지 계통연계 검토: 변압기 154kV/22.9kV 60MVA OLTC 탭 범위 ±10%(17스텝), 무효전력 보상용 SVC ±15 Mvar 설치.",
+    "async fn stream_chunks(rx: &mut mpsc::Receiver<Vec<u8>>, limit: usize) -> anyhow::Result<usize> { let mut total = 0; while let Some(buf) = rx.recv().await { total += buf.len(); if total >= limit { break; } } Ok(total) }",
+    "제어 루프 I-204 PID 튜닝 기록: 비례이득 Kp = 1.45, 적분시간 Ti = 18.0 s, 미분시간 Td = 2.2 s, 오버슈트 4.1% 미만 유지.",
+    "Balance Sheet Highlights (FY2025 Q4): Cash & Equivalents $142.8M (+12.4% YoY), Total Debt $38.5M, Operating Margin 19.6%, Free Cash Flow $31.2M.",
+    "방화구획 내화채움구조 시험성적서: 관통부 직경 100mm 강관, 차염성능 120분, 차열성능 120분 (KS F ISO 10295-1 합격).",
+    "Cholesky factorization H + lambda I = L L^T solves sequential block-wise optimal weight updates min ||X W - X Q||_F^2 row by row.",
+    "환경영향평가 대기질 측정 결과: 미세먼지(PM10) 34 μg/m³, 초미세먼지(PM2.5) 16 μg/m³, 이산화질소(NO2) 0.021 ppm으로 전 항목 기준치 이내.",
+    "Marine Gearbox G-12 reduction ratio 3.48:1, continuous rating 2,200 kW at 1,800 rpm, lube oil sump temperature 62 °C under 100% sea trial load.",
+    "개인정보 처리방침 제7조: 정보주체는 언제든지 개인정보 열람·정정·삭제·처리정지를 요구할 수 있으며, 회사는 10일 이내에 조치 결과를 통지합니다.",
+    "Semiconductor wafer fab UPW resistivity 18.2 MΩ·cm at 25 °C, TOC < 1.0 ppb, dissolved oxygen < 1.5 ppb, particle count (>0.05 μm) < 0.2/mL.",
+    "물류창고 자동화 설비 AS/RS 스태커 크레인 주행속도 180 m/min, 포크 인출속도 45 m/min, 최대 적재하중 1,500 kg/pallet.",
+    "Boundary value problem: -div(k grad u) = f on Omega with Dirichlet condition u = g_D on Gamma_D and Neumann flux k dn u = q_N on Gamma_N.",
+];
+
+fn cmd_collect_calib(pos: &[String], all: &[String]) -> Result<()> {
+    if pos.len() < 4 {
+        bail!("usage: bonsai_calib collect-calib <model_dir> <gocr|zoro> <out_imatrix> [--hessian <out_hess>] [--crops-dir <d>] [--texts-dir <d>] [--limit N]");
+    }
+    let model_dir = Path::new(&pos[1]);
+    let family = canonical_model(&pos[2]);
+    let out_im = Path::new(&pos[3]);
+    let out_hess = flag_value(all, "--hessian").map(PathBuf::from);
+    let crops_dir = flag_value(all, "--crops-dir").map(PathBuf::from);
+    let texts_dir = flag_value(all, "--texts-dir").map(PathBuf::from);
+    let limit = flag_value(all, "--limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(16);
+
+    std::env::set_var(PYRAMID_ENV, "0");
+    let device = accel::select_device()?;
+    let residency = Residency::shared(device.clone(), Budget::auto(&device));
+    let t0 = Instant::now();
+
+    if family == "zoro" {
+        let bb = ZoroBackbone::open_variant(model_dir, residency.clone(), StreamMode::Auto, true)?;
+        let mut prompts: Vec<String> = Vec::new();
+        prompts.extend(CALIB_EXTRA_TEXTS.iter().map(|s| s.to_string()));
+        if let Some(ref td) = texts_dir {
+            if td.exists() {
+                let mut entries: Vec<_> = fs::read_dir(td)?.flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+                for ent in entries {
+                    let p = ent.path();
+                    if p.extension().is_some_and(|e| e == "txt" || e == "md") {
+                        if let Ok(s) = fs::read_to_string(&p) {
+                            for chunk in s.split("\n\n").filter(|c| c.trim().len() >= 40) {
+                                prompts.push(chunk.trim().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        prompts.truncate(limit.max(28));
+        imatrix::start();
+        if out_hess.is_some() {
+            hessian::start();
+        }
+        for (i, text) in prompts.iter().enumerate() {
+            let mut ids = bb.tokenizer().encode(text)?.ids;
+            if ids.len() > 256 {
+                ids.truncate(256);
+            }
+            if ids.len() < 8 {
+                continue;
+            }
+            let split = (ids.len() / 3).max(4).min(ids.len() - 1);
+            let _ = bb.model().score_text(&ids[..split], &ids[split..])?;
+            if (i + 1) % 8 == 0 || i + 1 == prompts.len() {
+                println!("  [collect-calib zoro] {}/{} prompts ({:.1}s)", i + 1, prompts.len(), t0.elapsed().as_secs_f64());
+            }
+        }
+        let _ = eval_jev_gate3(model_dir, &bb)?;
+    } else {
+        let eng = open_variant(model_dir, residency.clone(), 256, Strategy::Autoregressive, Variant::Q8)?;
+        let samples = load_or_synth_gocr_images(crops_dir.as_deref(), limit)?;
+        let inputs: Vec<GocrInput> = samples
+            .iter()
+            .map(|(_, im, prompt)| Ok(GocrInput::new(gocr_prepare(im, 14, 2)?, prompt.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        let outs = eng.recognize(&inputs)?;
+        let eos = eng.decoder().eos_first();
+        let tokens: Vec<Vec<u32>> = outs
+            .iter()
+            .map(|o| if o.tokens.is_empty() { vec![eos] } else { o.tokens.clone() })
+            .collect();
+        imatrix::start();
+        if out_hess.is_some() {
+            hessian::start();
+        }
+        let siglit_path = model_dir.join(SIGLIT_HEAD_FILE);
+        let siglit = siglit_path.exists().then(|| SiglitHead::from_file(&siglit_path)).transpose()?;
+        let img_refs: Vec<&image::RgbImage> = samples.iter().map(|(_, im, _)| im).collect();
+        let _ = eng.encode_vision_grids(&img_refs, 576, siglit.as_ref())?;
+        let _ = eng.score(&inputs, &tokens)?;
+        println!(
+            "  [collect-calib gocr] {} crops ({:.1}s)",
+            samples.len(),
+            t0.elapsed().as_secs_f64()
+        );
+    }
+
+    let im_raw = imatrix::stop();
+    let im_map: Imatrix = im_raw.into_iter().map(|(k, (v, _cnt))| (k, v)).collect();
+    if let Some(parent) = out_im.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    save_imatrix(out_im, &im_map)?;
+    println!(
+        "[collect-calib] saved imatrix ({} tensors) -> {} ({:.1}s)",
+        im_map.len(),
+        out_im.display(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    if let Some(ref hp) = out_hess {
+        let h_map = hessian::stop();
+        if let Some(parent) = hp.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        save_hessian(hp, &h_map)?;
+        let total_mb: f64 = h_map.values().map(|(_, v)| v.len() * 4).sum::<usize>() as f64 / 1048576.0;
+        println!(
+            "[collect-calib] saved hessian ({} tensors, {total_mb:.1} MiB) -> {}",
+            h_map.len(),
+            hp.display()
+        );
+    }
+
+    residency.lock().unwrap().release_all()?;
+    accel::finish_process(&device, 0);
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+fn max_abs_diff_and_cos(a: &[f32], b: &[f32]) -> (f32, f64) {
+    let md = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    (md, cosine_f32(a, b))
+}
+
+fn cmd_bench_vision(pos: &[String], all: &[String]) -> Result<()> {
+    use std::io::{BufReader, BufWriter, Write as _};
+    if pos.len() < 2 {
+        bail!("usage: bonsai_calib bench-vision <gocr_dir|-> [--zoro-dir <d>] [--siglip2-dir <d>] [--crops-dir <d>] [--limit N] [--save-vecs <path>] [--compare-vecs <path>]");
+    }
+    let gocr_arg = &pos[1];
+    let zoro_dir = flag_value(all, "--zoro-dir").map(PathBuf::from);
+    let siglip2_dir = flag_value(all, "--siglip2-dir").map(PathBuf::from);
+    let crops_dir = flag_value(all, "--crops-dir").map(PathBuf::from);
+    let save_vecs = flag_value(all, "--save-vecs").map(PathBuf::from);
+    let compare_vecs = flag_value(all, "--compare-vecs").map(PathBuf::from);
+    let limit = flag_value(all, "--limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(8);
+
+    std::env::set_var(PYRAMID_ENV, "1");
+    let device = accel::select_device()?;
+    let residency = Residency::shared(device.clone(), Budget::auto(&device));
+    let mut collected_vecs: Vec<f32> = Vec::new();
+
+    // 1) CogViT + GLM-SigLiT benchmark & GPU vs CPU SigLiT parity
+    if gocr_arg != "-" {
+        let gocr_dir = Path::new(gocr_arg);
+        let eng = open_variant(gocr_dir, residency.clone(), 256, Strategy::Autoregressive, Variant::Auto)?;
+        let siglit_path = gocr_dir.join(SIGLIT_HEAD_FILE);
+        let siglit = siglit_path.exists().then(|| SiglitHead::from_file(&siglit_path)).transpose()?;
+        let samples = load_or_synth_gocr_images(crops_dir.as_deref(), limit)?;
+        let img_refs: Vec<&image::RgbImage> = samples.iter().map(|(_, im, _)| im).collect();
+        // Warmup
+        let _ = eng.encode_vision_grids(&img_refs[..1], 576, siglit.as_ref())?;
+        let t0 = Instant::now();
+        let gpu_grids = eng.encode_vision_grids(&img_refs, 576, siglit.as_ref())?;
+        let gpu_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let mut siglit_max_diff = 0.0f32;
+        if let Some(ref sh) = siglit {
+            let raw_grids = eng.encode_raw_post_norm_grids(&img_refs, 576)?;
+            for ((rows, cols, w, h, raw), gg) in raw_grids.iter().zip(gpu_grids.iter()) {
+                let cpu_g = sh.project_grid(raw, *rows, *cols, *w, *h)?;
+                for (&a, &b) in gg.patches.iter().zip(cpu_g.patches.iter()) {
+                    siglit_max_diff = siglit_max_diff.max((a - b).abs());
+                }
+                for (&a, &b) in gg.pooled.iter().zip(cpu_g.pooled.iter()) {
+                    siglit_max_diff = siglit_max_diff.max((a - b).abs());
+                }
+            }
+        }
+        for gg in &gpu_grids {
+            collected_vecs.extend_from_slice(&gg.pooled);
+        }
+        println!(
+            "[bench-vision] CogViT+SigLiT ({}, {} crops): {:.2} ms total ({:.2} ms/crop) · SigLiT GPU-vs-CPU max_diff={siglit_max_diff:.2e}",
+            eng.quant(),
+            samples.len(),
+            gpu_ms,
+            gpu_ms / samples.len().max(1) as f64,
+        );
+    }
+    residency.lock().unwrap().release_all()?;
+
+    // 2) Zoro Qwen3.5 ViT benchmark
+    if let Some(ref zd) = zoro_dir {
+        let bb = ZoroBackbone::open_variant(zd, residency.clone(), StreamMode::Auto, false)?;
+        let active = load_active(zd)?;
+        if let Some(mm_path) = active.mmproj {
+            let wf = Arc::new(WeightFile::open(&mm_path)?);
+            let vcfg = zorogravity_core::ai::zoro::vision::VisionConfig::from_file(&wf)?;
+            let samples = load_or_synth_gocr_images(crops_dir.as_deref(), 2)?;
+            let img = zorogravity_core::ai::zoro::vision::prepare(&samples[0].1, &vcfg, 256 * 256)?;
+            let handles = residency.lock().unwrap().enter(bb.model().spec(), &Phase::new("zoro:vision", [Group::Vision]))?;
+            let first = zorogravity_core::ai::zoro::vision::encode(&vcfg, &handles[0], &img, &device)?;
+            let flat = first.flatten_all()?.to_vec1::<f32>()?;
+            collected_vecs.extend_from_slice(&flat);
+            let t0 = Instant::now();
+            for _ in 0..3 {
+                let _ = zorogravity_core::ai::zoro::vision::encode(&vcfg, &handles[0], &img, &device)?;
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / 3.0;
+            println!("[bench-vision] Zoro ViT ({} patches, 24L): {:.2} ms/img", img.n_patches(), ms);
+        }
+        drop(bb);
+        residency.lock().unwrap().release_all()?;
+    }
+
+    // 3) SigLIP2 / SigViT (real dir if present)
+    if let Some(ref sd) = siglip2_dir {
+        let sig2 = zorogravity_core::ai::siglip2::Siglip2::open(sd, residency.clone())?;
+        let scfg = sig2.config();
+        let max_patches = scfg.pos_side * scfg.pos_side;
+        let samples = load_or_synth_gocr_images(crops_dir.as_deref(), limit)?;
+        let pinputs: Vec<_> = samples
+            .iter()
+            .map(|(_, im, _)| zorogravity_core::ai::siglip2::image::prepare(im, scfg.patch, max_patches))
+            .collect::<Result<_>>()?;
+        let _ = sig2.encode_image(&pinputs[0])?;
+        let t0 = Instant::now();
+        let embs = sig2.encode_images(&pinputs)?;
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        for e in &embs {
+            collected_vecs.extend_from_slice(&e.pooled);
+        }
+        println!(
+            "[bench-vision] SigLIP2/SigViT ({} imgs): {:.2} ms ({:.2} ms/img)",
+            pinputs.len(),
+            ms,
+            ms / pinputs.len().max(1) as f64
+        );
+    }
+
+    if let Some(ref sv) = save_vecs {
+        let mut w = BufWriter::new(fs::File::create(sv)?);
+        let len_u64 = collected_vecs.len() as u64;
+        w.write_all(&len_u64.to_le_bytes())?;
+        write_f32_le_slice(&mut w, &collected_vecs)?;
+        w.flush()?;
+        println!("[bench-vision] saved {} floats -> {}", collected_vecs.len(), sv.display());
+    }
+    if let Some(ref cv) = compare_vecs {
+        let mut r = BufReader::new(fs::File::open(cv)?);
+        let mut len_buf = [0u8; 8];
+        std::io::Read::read_exact(&mut r, &mut len_buf)?;
+        let n = u64::from_le_bytes(len_buf) as usize;
+        let ref_vecs = read_f32_le_vec(&mut r, n)?;
+        if ref_vecs.len() != collected_vecs.len() {
+            println!(
+                "[bench-vision] parity length mismatch: ref={} vs cur={}",
+                ref_vecs.len(),
+                collected_vecs.len()
+            );
+        } else {
+            let (md, cos) = max_abs_diff_and_cos(&ref_vecs, &collected_vecs);
+            println!("[bench-vision] ref-vs-cur parity ({n} floats): max_abs_diff={md:.2e} cos={cos:.7}");
+        }
+    }
+
+    residency.lock().unwrap().release_all()?;
+    accel::finish_process(&device, 0);
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let all: Vec<String> = std::env::args().skip(1).collect();
     let pos = positional_args(&all);
     match pos.first().map(String::as_str) {
         Some("pyramid") => cmd_pyramid(&pos, &all),
         Some("build-nv") => cmd_build_nv(&pos, &all),
+        Some("collect-calib") => cmd_collect_calib(&pos, &all),
+        Some("bench-vision") => cmd_bench_vision(&pos, &all),
         Some("compress-sidecar") => cmd_compress_sidecar(&pos),
         Some("zoro-boundary") => cmd_zoro_boundary(&pos, &all),
         Some("zoro-pointer-hidden") => cmd_zoro_pointer_hidden(&pos, &all),
         Some("gocr-boundary") => cmd_gocr_boundary(&pos, &all),
         Some("zoro-verify") => cmd_zoro_verify(&pos, &all),
         Some("verify-gocr") => cmd_verify_gocr(&pos, &all),
-        other => bail!("unknown subcommand {other:?}; expected pyramid | build-nv | compress-sidecar | zoro-boundary | zoro-pointer-hidden | gocr-boundary | zoro-verify | verify-gocr"),
+        other => bail!("unknown subcommand {other:?}; expected pyramid | build-nv | collect-calib | bench-vision | compress-sidecar | zoro-boundary | zoro-pointer-hidden | gocr-boundary | zoro-verify | verify-gocr"),
     }
 }

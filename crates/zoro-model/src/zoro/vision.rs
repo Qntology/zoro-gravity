@@ -8,13 +8,17 @@
 //! 이 비전 단계의 결과(이미지 토큰)는 CPU 로 옮긴 뒤 비전 타워를 내리고, 텍스트 블록을 올려 `<|image_pad|>` 자리에 넣습니다
 //! (`ZoroModel::generate_with_image`). 판단(포인터)과 글쓰기에는 비전 타워가 올라오지 않습니다.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use anyhow::{bail, Context, Result};
-use candle_core::{DType, Device, Tensor};
+use candle_core::{DType, Device, Tensor, TensorId};
 use image::imageops::{resize, FilterType};
 use image::RgbImage;
 
 use zoro_runtime::attention::{full_attention, layer_norm, Rope, ATTN_QUERY_CHUNK};
 use zoro_runtime::residency::Loaded;
+use zoro_runtime::verify;
 use zoro_runtime::weights::WeightFile;
 
 const P: &str = "model.visual";
@@ -149,26 +153,70 @@ pub fn prepare_patch_embed(t: Tensor) -> candle_core::Result<Tensor> {
 
 pub const PATCH_EMBED: &str = "model.visual.patch_embed.proj.weight";
 
-fn linear_bias(w: &Loaded, name: &str, x: &Tensor) -> Result<Tensor> {
-    let y = if x.dtype() == DType::F32 {
-        w.linear(&format!("{P}.{name}.weight"), x)?
+fn linear(w: &Loaded, name: &str, x: &Tensor) -> Result<Tensor> {
+    if x.dtype() == DType::F32 {
+        w.linear(&format!("{P}.{name}.weight"), x)
     } else {
-        w.linear(&format!("{P}.{name}.weight"), &x.to_dtype(DType::F32)?)?
-    };
-    let b = w.dense(&format!("{P}.{name}.bias"))?;
-    if b.dtype() == DType::F32 {
-        Ok(y.broadcast_add(b)?)
-    } else {
-        Ok(y.broadcast_add(&b.to_dtype(DType::F32)?)?)
+        w.linear(&format!("{P}.{name}.weight"), &x.to_dtype(DType::F32)?)
     }
 }
 
+fn dense_f32<'a>(w: &'a Loaded, name: &str) -> Result<std::borrow::Cow<'a, Tensor>> {
+    let t = w.dense(&format!("{P}.{name}"))?;
+    if t.dtype() == DType::F32 {
+        Ok(std::borrow::Cow::Borrowed(t))
+    } else {
+        Ok(std::borrow::Cow::Owned(t.to_dtype(DType::F32)?))
+    }
+}
+
+fn linear_bias(w: &Loaded, name: &str, x: &Tensor) -> Result<Tensor> {
+    let y = linear(w, name, x)?;
+    let b = dense_f32(w, &format!("{name}.bias"))?;
+    Ok(y.broadcast_add(b.as_ref())?)
+}
+
 fn ln(w: &Loaded, name: &str, x: &Tensor) -> Result<Tensor> {
-    let wr = w.dense(&format!("{P}.{name}.weight"))?;
-    let br = w.dense(&format!("{P}.{name}.bias"))?;
-    let weight = if wr.dtype() == DType::F32 { wr.clone() } else { wr.to_dtype(DType::F32)? };
-    let bias = if br.dtype() == DType::F32 { br.clone() } else { br.to_dtype(DType::F32)? };
-    layer_norm(x, &weight, &bias, LN_EPS)
+    let weight = dense_f32(w, &format!("{name}.weight"))?;
+    let bias = dense_f32(w, &format!("{name}.bias"))?;
+    if !x.device().is_cpu() && verify::vis_ops_trusted(x.device()) {
+        return Ok(candle_core::vis_ops::fused_res_layernorm_ls(
+            x, None, None, Some(weight.as_ref()), Some(bias.as_ref()), LN_EPS as f32, DType::F32,
+        )?.1);
+    }
+    layer_norm(x, weight.as_ref(), bias.as_ref(), LN_EPS)
+}
+
+#[derive(Clone)]
+struct ZoroVisRope {
+    rope: Rope,
+    patch_yx: Tensor,
+    inv_freq: Tensor,
+}
+
+fn zoro_rope_cache() -> &'static Mutex<HashMap<(usize, usize, usize, usize, String), ZoroVisRope>> {
+    static CACHE: OnceLock<Mutex<HashMap<(usize, usize, usize, usize, String), ZoroVisRope>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        zoro_runtime::residency::register_settle_hook(clear_device_caches);
+        Mutex::new(HashMap::new())
+    })
+}
+
+fn zoro_pos_cache() -> &'static Mutex<HashMap<(TensorId, usize, usize, String), Tensor>> {
+    static CACHE: OnceLock<Mutex<HashMap<(TensorId, usize, usize, String), Tensor>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        zoro_runtime::residency::register_settle_hook(clear_device_caches);
+        Mutex::new(HashMap::new())
+    })
+}
+
+pub fn clear_device_caches() {
+    if let Ok(mut g) = zoro_rope_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = zoro_pos_cache().lock() {
+        g.clear();
+    }
 }
 
 /// 패치마다 (행, 열) 위치 — 병합 창 순서 (`get_vision_position_ids`)
@@ -187,12 +235,22 @@ fn positions(cfg: &VisionConfig, gh: usize, gw: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// 2차원 RoPE 표: 회전 차원 head_dim/2 의 주파수(theta 10000)를 행 위치 · 열 위치에 한 벌씩 (`Qwen3_5VisionRotaryEmbedding`)
-fn rope(cfg: &VisionConfig, pos: &[(usize, usize)], device: &Device) -> Result<Rope> {
+/// 2차원 RoPE 표 + 융합 `vis_ops` 용 `(patch_yx, inv_freq)` 캐시
+fn rope_parts(cfg: &VisionConfig, gh: usize, gw: usize, pos: &[(usize, usize)], device: &Device) -> Result<ZoroVisRope> {
+    let key = (gh, gw, cfg.merge, cfg.head_dim(), format!("{:?}", device.location()));
+    if let Ok(guard) = zoro_rope_cache().lock() {
+        if let Some(c) = guard.get(&key) {
+            return Ok(c.clone());
+        }
+    }
     let half = cfg.head_dim() / 2;
     let inv: Vec<f64> = (0..half / 2).map(|i| 10000f64.powf(-(2.0 * i as f64) / half as f64)).collect();
+    let inv_f32: Vec<f32> = inv.iter().map(|&v| v as f32).collect();
     let (mut cos, mut sin) = (Vec::with_capacity(pos.len() * half), Vec::with_capacity(pos.len() * half));
+    let mut yx = Vec::with_capacity(pos.len() * 2);
     for &(r, c) in pos {
+        yx.push(r as u32);
+        yx.push(c as u32);
         for p in [r, c] {
             for f in &inv {
                 let a = p as f64 * f;
@@ -201,11 +259,29 @@ fn rope(cfg: &VisionConfig, pos: &[(usize, usize)], device: &Device) -> Result<R
             }
         }
     }
-    Rope::from_tables(Tensor::from_vec(cos, (pos.len(), half), device)?, Tensor::from_vec(sin, (pos.len(), half), device)?)
+    let entry = ZoroVisRope {
+        rope: Rope::from_tables(Tensor::from_vec(cos, (pos.len(), half), device)?, Tensor::from_vec(sin, (pos.len(), half), device)?)?,
+        patch_yx: Tensor::from_vec(yx, (pos.len(), 2), device)?,
+        inv_freq: Tensor::from_vec(inv_f32, half / 2, device)?,
+    };
+    if let Ok(mut guard) = zoro_rope_cache().lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, entry.clone());
+    }
+    Ok(entry)
 }
 
-/// 위치 표 48 × 48 을 패치 격자에 쌍선형으로 맞춘 값 `[패치, D]` (`get_vision_bilinear_indices_and_weights` 와 같은 모서리 · 가중치)
+/// 위치 표 48 × 48 을 패치 격자에 쌍선형으로 맞춘 값 `[패치, D]` (장치 캐시 재사용)
 fn position_embeddings(w: &Loaded, cfg: &VisionConfig, gh: usize, gw: usize, pos: &[(usize, usize)], device: &Device) -> Result<Tensor> {
+    let table = w.dense(&format!("{P}.pos_embed.weight"))?;
+    let key = (table.id(), gh, gw, format!("{:?}", device.location()));
+    if let Ok(guard) = zoro_pos_cache().lock() {
+        if let Some(c) = guard.get(&key) {
+            return Ok(c.clone());
+        }
+    }
     let side = cfg.grid_side;
     let lin = |n: usize| -> Vec<f64> { (0..n).map(|i| if n == 1 { 0.0 } else { i as f64 * (side - 1) as f64 / (n - 1) as f64 }).collect() };
     let (hs, ws) = (lin(gh), lin(gw));
@@ -222,7 +298,6 @@ fn position_embeddings(w: &Loaded, cfg: &VisionConfig, gh: usize, gw: usize, pos
             wt[k].push(weight);
         }
     }
-    let table = w.dense(&format!("{P}.pos_embed.weight"))?;
     let mut acc: Option<Tensor> = None;
     for k in 0..4 {
         let rows = table.index_select(&Tensor::new(idx[k].as_slice(), table.device())?, 0)?.to_dtype(DType::F32)?.to_device(device)?;
@@ -233,24 +308,44 @@ fn position_embeddings(w: &Loaded, cfg: &VisionConfig, gh: usize, gw: usize, pos
             None => term,
         });
     }
-    acc.context("위치가 없습니다")
+    let res = acc.context("위치가 없습니다")?;
+    if let Ok(mut guard) = zoro_pos_cache().lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, res.clone());
+    }
+    Ok(res)
 }
 
-fn block(cfg: &VisionConfig, w: &Loaded, i: usize, x: &Tensor, rope: &Rope) -> Result<Tensor> {
-    let b = format!("blocks.{i}");
-    let n = x.dim(0)?;
+fn attention_from_normed(cfg: &VisionConfig, w: &Loaded, b: &str, h: &Tensor, rope: &ZoroVisRope) -> Result<Tensor> {
+    let n = h.dim(0)?;
     let (nh, d) = (cfg.heads, cfg.head_dim());
-    let h = ln(w, &format!("{b}.norm1"), x)?;
-    let qkv = linear_bias(w, &format!("{b}.attn.qkv"), &h)?.reshape((n, 3, nh, d))?.permute((1, 2, 0, 3))?.contiguous()?;
-    let (q, k, v) = (qkv.narrow(0, 0, 1)?.squeeze(0)?, qkv.narrow(0, 1, 1)?.squeeze(0)?, qkv.narrow(0, 2, 1)?.squeeze(0)?.contiguous()?);
-    let q = rope.apply(&q.contiguous()?)?;
-    let k = rope.apply(&k.contiguous()?)?;
+    let (q, k, v) = if !h.device().is_cpu() && verify::vis_ops_trusted(h.device()) {
+        let qkv_raw = linear(w, &format!("{b}.attn.qkv"), h)?;
+        let qkv_b = dense_f32(w, &format!("{b}.attn.qkv.bias"))?;
+        candle_core::vis_ops::fused_vis_qkv_2d_rope(
+            &qkv_raw,
+            Some(qkv_b.as_ref()),
+            None,
+            None,
+            &rope.patch_yx,
+            &rope.inv_freq,
+            nh,
+            d,
+            d,
+            false,
+            false,
+            LN_EPS as f32,
+        )?
+    } else {
+        let qkv = linear_bias(w, &format!("{b}.attn.qkv"), h)?.reshape((n, 3, nh, d))?.permute((1, 2, 0, 3))?.contiguous()?;
+        let (q, k, v) = (qkv.narrow(0, 0, 1)?.squeeze(0)?, qkv.narrow(0, 1, 1)?.squeeze(0)?, qkv.narrow(0, 2, 1)?.squeeze(0)?.contiguous()?);
+        (rope.rope.apply(&q.contiguous()?)?, rope.rope.apply(&k.contiguous()?)?, v)
+    };
     let o = full_attention(&q, &k, &v, 1.0 / (d as f64).sqrt(), ATTN_QUERY_CHUNK)?;
     let o = o.transpose(0, 1)?.contiguous()?.reshape((n, nh * d))?;
-    let x = (x + linear_bias(w, &format!("{b}.attn.proj"), &o)?)?;
-    let h = ln(w, &format!("{b}.norm2"), &x)?;
-    let m = linear_bias(w, &format!("{b}.mlp.linear_fc1"), &h)?.gelu()?;
-    Ok((x + linear_bias(w, &format!("{b}.mlp.linear_fc2"), &m)?)?)
+    linear_bias(w, &format!("{b}.attn.proj"), &o)
 }
 
 /// 이미지 한 장을 이미지 토큰 `[병합 토큰, out]` (F32, `device`) 으로 바꿉니다. `w` 는 비전 단계의 묶음입니다.
@@ -263,15 +358,85 @@ pub fn encode(cfg: &VisionConfig, w: &Loaded, img: &VisionImage, device: &Device
         bail!("패치 격자 {} × {} 가 병합 {} 의 배수가 아닙니다", img.grid_h, img.grid_w, cfg.merge);
     }
     let pos = positions(cfg, img.grid_h, img.grid_w);
-    let x = Tensor::from_slice(&img.patches, (n, 3 * cfg.patch * cfg.patch), device)?;
-    let mut x = (linear_bias(w, "patch_embed.proj", &x)? + position_embeddings(w, cfg, img.grid_h, img.grid_w, &pos, device)?)?;
-    let rope = rope(cfg, &pos, device)?;
-    for i in 0..cfg.depth {
-        x = block(cfg, w, i, &x, &rope)?;
-    }
+    let px = Tensor::from_slice(&img.patches, (n, 3 * cfg.patch * cfg.patch), device)?;
+    let mut x = (linear_bias(w, "patch_embed.proj", &px)? + position_embeddings(w, cfg, img.grid_h, img.grid_w, &pos, device)?)?;
+    let rope = rope_parts(cfg, img.grid_h, img.grid_w, &pos, device)?;
+
+    let use_vis = !device.is_cpu() && verify::vis_ops_trusted(device);
+    let eps = LN_EPS as f32;
+    let x = if use_vis && cfg.depth > 0 {
+        let mut h = candle_core::vis_ops::fused_res_layernorm_ls(
+            &x,
+            None,
+            None,
+            Some(dense_f32(w, "blocks.0.norm1.weight")?.as_ref()),
+            Some(dense_f32(w, "blocks.0.norm1.bias")?.as_ref()),
+            eps,
+            DType::F32,
+        )?.1;
+        for i in 0..cfg.depth {
+            let b = format!("blocks.{i}");
+            let attn = attention_from_normed(cfg, w, &b, &h, &rope)?;
+            let (x_mid, h_mlp) = candle_core::vis_ops::fused_res_layernorm_ls(
+                &x,
+                Some(&attn),
+                None,
+                Some(dense_f32(w, &format!("{b}.norm2.weight"))?.as_ref()),
+                Some(dense_f32(w, &format!("{b}.norm2.bias"))?.as_ref()),
+                eps,
+                DType::F32,
+            )?;
+            let fc1 = linear(w, &format!("{b}.mlp.linear_fc1"), &h_mlp)?;
+            let m = candle_core::vis_ops::fused_bias_gelu(
+                &fc1,
+                Some(dense_f32(w, &format!("{b}.mlp.linear_fc1.bias"))?.as_ref()),
+                candle_core::vis_ops::GeluMode::PytorchTanh,
+            )?;
+            let mlp_out = linear_bias(w, &format!("{b}.mlp.linear_fc2"), &m)?;
+            let (next_w, next_b) = if i + 1 < cfg.depth {
+                let nb = format!("blocks.{}", i + 1);
+                (dense_f32(w, &format!("{nb}.norm1.weight"))?, dense_f32(w, &format!("{nb}.norm1.bias"))?)
+            } else {
+                (dense_f32(w, "merger.norm.weight")?, dense_f32(w, "merger.norm.bias")?)
+            };
+            let (x_next, h_next) = candle_core::vis_ops::fused_res_layernorm_ls(
+                &x_mid,
+                Some(&mlp_out),
+                None,
+                Some(next_w.as_ref()),
+                Some(next_b.as_ref()),
+                eps,
+                DType::F32,
+            )?;
+            x = x_next;
+            h = h_next;
+        }
+        h
+    } else {
+        for i in 0..cfg.depth {
+            let b = format!("blocks.{i}");
+            let h = ln(w, &format!("{b}.norm1"), &x)?;
+            let attn = attention_from_normed(cfg, w, &b, &h, &rope)?;
+            let x_mid = (x + attn)?;
+            let h_mlp = ln(w, &format!("{b}.norm2"), &x_mid)?;
+            let m = linear_bias(w, &format!("{b}.mlp.linear_fc1"), &h_mlp)?.gelu()?;
+            x = (x_mid + linear_bias(w, &format!("{b}.mlp.linear_fc2"), &m)?)?;
+        }
+        ln(w, "merger.norm", &x)?
+    };
+
     let mm = cfg.merge * cfg.merge;
-    let x = ln(w, "merger.norm", &x)?.reshape((n / mm, mm * cfg.hidden))?;
-    let h = linear_bias(w, "merger.linear_fc1", &x)?.gelu_erf()?;
+    let x = x.reshape((n / mm, mm * cfg.hidden))?;
+    let h = if use_vis {
+        let fc1 = linear(w, "merger.linear_fc1", &x)?;
+        candle_core::vis_ops::fused_bias_gelu(
+            &fc1,
+            Some(dense_f32(w, "merger.linear_fc1.bias")?.as_ref()),
+            candle_core::vis_ops::GeluMode::ExactErf,
+        )?
+    } else {
+        linear_bias(w, "merger.linear_fc1", &x)?.gelu_erf()?
+    };
     linear_bias(w, "merger.linear_fc2", &h)
 }
 

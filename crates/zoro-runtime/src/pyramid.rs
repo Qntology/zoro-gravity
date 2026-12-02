@@ -26,7 +26,9 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use candle_core::quantized::bonsai::{BONSAI_BLOCK_BYTES, BONSAI_BLOCK_ELEMS};
 use candle_core::quantized::gguf_file::Value;
-use candle_core::quantized::{encode_nvfp4_rows, encode_nvfp8_rows, GgmlDType};
+use candle_core::quantized::{
+    encode_nvfp4_rows, encode_nvfp4_rows_gptq, encode_nvfp8_rows, encode_nvfp8_rows_gptq, GgmlDType,
+};
 use candle_core::Device;
 use serde_json::json;
 
@@ -169,6 +171,67 @@ pub fn load_imatrix(path: &Path) -> Result<Imatrix> {
         m.insert(k, v);
     }
     Ok(m)
+}
+
+/// 블록 대각 입력 헤시안: 텐서 이름 → `(block_dim, h_blocks)` (`H_b = X_b^T X_b`, 행 우선 `[n_blocks, block_dim, block_dim]`).
+pub type BlockHessian = HashMap<String, (usize, Vec<f32>)>;
+
+const HESSIAN_MAGIC: &[u8; 4] = b"BPHS";
+
+pub fn save_hessian(path: &Path, h: &BlockHessian) -> Result<()> {
+    let mut keys: Vec<&String> = h.keys().collect();
+    keys.sort();
+    let f = File::create(path).with_context(|| format!("{} 를 만들 수 없습니다", path.display()))?;
+    let mut w = BufWriter::new(f);
+    w.write_all(HESSIAN_MAGIC)?;
+    w.write_all(&(keys.len() as u32).to_le_bytes())?;
+    for k in keys {
+        let (bdim, vals) = &h[k];
+        w.write_all(&(k.len() as u32).to_le_bytes())?;
+        w.write_all(k.as_bytes())?;
+        w.write_all(&(*bdim as u32).to_le_bytes())?;
+        w.write_all(&(vals.len() as u64).to_le_bytes())?;
+        for &v in vals {
+            w.write_all(&v.to_le_bytes())?;
+        }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+pub fn load_hessian(path: &Path) -> Result<BlockHessian> {
+    use std::io::{BufReader, Read};
+    let f = File::open(path).with_context(|| format!("{} 를 읽을 수 없습니다", path.display()))?;
+    let mut r = BufReader::new(f);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != HESSIAN_MAGIC {
+        bail!("{} 는 블록 헤시안(BPHS) 파일이 아닙니다", path.display());
+    }
+    let mut u4 = [0u8; 4];
+    r.read_exact(&mut u4)?;
+    let n = u32::from_le_bytes(u4) as usize;
+    let mut out = BlockHessian::with_capacity(n);
+    for _ in 0..n {
+        r.read_exact(&mut u4)?;
+        let kl = u32::from_le_bytes(u4) as usize;
+        let mut kb = vec![0u8; kl];
+        r.read_exact(&mut kb)?;
+        let key = String::from_utf8(kb)?;
+        r.read_exact(&mut u4)?;
+        let bdim = u32::from_le_bytes(u4) as usize;
+        let mut u8b = [0u8; 8];
+        r.read_exact(&mut u8b)?;
+        let vlen = u64::from_le_bytes(u8b) as usize;
+        let mut raw = vec![0u8; vlen * 4];
+        r.read_exact(&mut raw)?;
+        let vals: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        out.insert(key, (bdim, vals));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1208,6 +1271,21 @@ pub fn build_nv_with_merge(
     out_dir: Option<&Path>,
     log: &mut dyn FnMut(&str),
 ) -> Result<Vec<Built>> {
+    build_nv_with_options(model_dir, model, plan, corpus, imatrix, None, merge_bonsai, out_dir, log)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_nv_with_options(
+    model_dir: &Path,
+    model: &str,
+    plan: &Plan,
+    corpus: &[String],
+    imatrix: Option<Arc<Imatrix>>,
+    hessian: Option<Arc<BlockHessian>>,
+    merge_bonsai: Option<&Path>,
+    out_dir: Option<&Path>,
+    log: &mut dyn FnMut(&str),
+) -> Result<Vec<Built>> {
     let family = Family::of(model).ok_or_else(|| anyhow!("모르는 모델 {model}"))?;
     let mut record = read_record(model_dir)?;
     let file_name = record_file(&record)?;
@@ -1491,10 +1569,21 @@ pub fn build_nv_with_merge(
                 .and_then(|m| m.get(base))
                 .map(Vec::as_slice)
                 .filter(|imp| imp.len() == cols);
-            let parts = match target {
-                NvTarget::Nvfp4 => encode_nvfp4_rows(&w, cols, im)?,
-                NvTarget::Nvfp8 => encode_nvfp8_rows(&w, cols, im)?,
-                NvTarget::Ggml(_) => bail!("unexpected GGML target for {base}"),
+            let h_entry = hessian
+                .as_ref()
+                .and_then(|hm| hm.get(base))
+                .filter(|(bdim, hb)| {
+                    *bdim > 0
+                        && cols.is_multiple_of(*bdim)
+                        && (target == NvTarget::Nvfp8 || bdim.is_multiple_of(16))
+                        && hb.len() == (cols / *bdim) * (*bdim) * (*bdim)
+                });
+            let parts = match (target, h_entry) {
+                (NvTarget::Nvfp4, Some((bdim, hb))) => encode_nvfp4_rows_gptq(&w, cols, *bdim, hb)?,
+                (NvTarget::Nvfp8, Some((bdim, hb))) => encode_nvfp8_rows_gptq(&w, cols, *bdim, hb)?,
+                (NvTarget::Nvfp4, None) => encode_nvfp4_rows(&w, cols, im)?,
+                (NvTarget::Nvfp8, None) => encode_nvfp8_rows(&w, cols, im)?,
+                (NvTarget::Ggml(_), _) => bail!("unexpected GGML target for {base}"),
             };
             cached = Some((base.to_string(), parts));
         }

@@ -101,6 +101,10 @@ fn main() -> Result<()> {
             let cpu_vs_exact = verify::rel_err(&y_ref, &y_exact)?;
 
             let iters = if rows == 1 { 50 } else { 10 };
+            for _ in 0..3 {
+                black_box(m_dev.forward(&x_dev)?);
+            }
+            black_box(m_dev.forward(&x_dev)?.to_device(&Device::Cpu)?);
             let t = Instant::now();
             for _ in 0..iters {
                 black_box(m_dev.forward(&x_dev)?);
@@ -153,6 +157,10 @@ fn main() -> Result<()> {
                 let y_dev = bw_dev.forward(&x_dev)?.to_device(&Device::Cpu)?;
                 let err = verify::rel_err(&y_dev, &y_ref)?;
                 let iters = if rows == 1 { 50 } else { 10 };
+                for _ in 0..3 {
+                    black_box(bw_dev.forward(&x_dev)?);
+                }
+                black_box(bw_dev.forward(&x_dev)?.to_device(&Device::Cpu)?);
                 let t = Instant::now();
                 for _ in 0..iters {
                     black_box(bw_dev.forward(&x_dev)?);
@@ -210,6 +218,10 @@ fn main() -> Result<()> {
                 let y_dev = nw_dev.forward(&x_dev)?.to_device(&Device::Cpu)?;
                 let err = verify::rel_err(&y_dev, &y_ref)?;
                 let iters = if rows == 1 { 50 } else { 10 };
+                for _ in 0..3 {
+                    black_box(nw_dev.forward(&x_dev)?);
+                }
+                black_box(nw_dev.forward(&x_dev)?.to_device(&Device::Cpu)?);
                 let t = Instant::now();
                 for _ in 0..iters {
                     black_box(nw_dev.forward(&x_dev)?);

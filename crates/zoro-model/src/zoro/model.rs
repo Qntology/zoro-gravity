@@ -63,7 +63,11 @@ const ZERO_CENTERED: [&str; 5] =
     [".attn_norm.weight", ".post_attention_norm.weight", ".attn_q_norm.weight", ".attn_k_norm.weight", "output_norm.weight"];
 
 fn prepared(name: &str) -> bool {
-    name.ends_with(".ssm_a") || name == vision::PATCH_EMBED || ZERO_CENTERED.iter().any(|s| name.ends_with(s))
+    name.ends_with(".ssm_a")
+        || name == vision::PATCH_EMBED
+        || ZERO_CENTERED.iter().any(|s| name.ends_with(s))
+        || (name.starts_with("model.visual.")
+            && (name.ends_with(".bias") || name.ends_with("norm.weight") || name.ends_with("norm1.weight") || name.ends_with("norm2.weight")))
 }
 
 fn prepare(name: &str, t: Tensor) -> candle_core::Result<Tensor> {
@@ -74,6 +78,8 @@ fn prepare(name: &str, t: Tensor) -> candle_core::Result<Tensor> {
         t.exp()?.neg()
     } else if ZERO_CENTERED.iter().any(|s| name.ends_with(s)) {
         t.affine(1.0, 1.0)
+    } else if name.starts_with("model.visual.") && t.rank() == 1 && t.dtype() != DType::F32 {
+        t.to_dtype(DType::F32)
     } else {
         Ok(t)
     }

@@ -270,6 +270,88 @@ pub fn lm_head_quant_argmax_trusted(device: &Device) -> bool {
     })
 }
 
+/// GPU 비전 융합 커널(`candle_core::vis_ops`: `fused_res_layernorm_ls`, `fused_bias_gelu`,
+/// `fused_vis_qkv_2d_rope`)이 장치에서 CPU 기준과 일치하는지 검증합니다.
+pub fn vis_ops_trusted(device: &Device) -> bool {
+    if !(device.is_cuda() || device.is_rocm()) {
+        return false;
+    }
+    if crate::env::var("VIS_OPS").is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no" | "disable" | "disabled"
+        )
+    }) {
+        return false;
+    }
+    trusted(device, "vis_ops", 1e-3, || {
+        use candle_core::vis_ops::{fused_bias_gelu, fused_res_layernorm_ls, fused_vis_qkv_2d_rope, GeluMode};
+        // 1) fused_res_layernorm_ls with +1000 DC offset (Chan-Welford)
+        let mut raw = det_normal(4 * 128, 81);
+        for v in &mut raw[2 * 128..] {
+            *v += 1000.0;
+        }
+        let x = Tensor::from_vec(raw, (4, 128), &Device::Cpu)?;
+        let delta = Tensor::from_vec(det_normal(4 * 128, 82), (4, 128), &Device::Cpu)?;
+        let w = Tensor::from_vec(det_normal(128, 83), 128, &Device::Cpu)?;
+        let b = Tensor::from_vec(det_normal(128, 84), 128, &Device::Cpu)?;
+        let (want_r, want_n) = fused_res_layernorm_ls(&x, Some(&delta), None, Some(&w), Some(&b), 1e-6, DType::F32)?;
+        let (got_r, got_n) = fused_res_layernorm_ls(
+            &x.to_device(device)?,
+            Some(&delta.to_device(device)?),
+            None,
+            Some(&w.to_device(device)?),
+            Some(&b.to_device(device)?),
+            1e-6,
+            DType::F32,
+        )?;
+        let e1 = rel_err(&got_r.to_device(&Device::Cpu)?, &want_r)?;
+        let e2 = rel_err(&got_n.to_device(&Device::Cpu)?, &want_n)?;
+
+        // 2) fused_bias_gelu (ExactErf + PytorchTanh)
+        let bg = Tensor::from_vec(det_normal(128, 85), 128, &Device::Cpu)?;
+        for mode in [GeluMode::ExactErf, GeluMode::PytorchTanh] {
+            let wg = fused_bias_gelu(&x, Some(&bg), mode)?;
+            let gg = fused_bias_gelu(&x.to_device(device)?, Some(&bg.to_device(device)?), mode)?;
+            let eg = rel_err(&gg.to_device(&Device::Cpu)?, &wg)?;
+            if eg > 1e-3 {
+                return Ok(eg);
+            }
+        }
+
+        // 3) fused_vis_qkv_2d_rope (with head Q/K RMSNorm, rot_dim = head_dim)
+        let (ntok, nh, hd) = (6usize, 4usize, 64usize);
+        let qkv = Tensor::from_vec(det_normal(ntok * 3 * nh * hd, 86), (ntok, 3 * nh * hd), &Device::Cpu)?;
+        let qkv_b = Tensor::from_vec(det_normal(3 * nh * hd, 87), 3 * nh * hd, &Device::Cpu)?;
+        let qnw = Tensor::from_vec(det_normal(hd, 88), hd, &Device::Cpu)?;
+        let knw = Tensor::from_vec(det_normal(hd, 89), hd, &Device::Cpu)?;
+        let yx = Tensor::from_vec(vec![0u32, 0, 0, 1, 1, 0, 1, 1, 0, 2, 1, 2], (ntok, 2), &Device::Cpu)?;
+        let inv: Vec<f32> = (0..hd / 4).map(|i| 10000f32.powf(-(4.0 * i as f32) / hd as f32)).collect();
+        let inv_t = Tensor::from_vec(inv, hd / 4, &Device::Cpu)?;
+        let (wq, wk, wv) = fused_vis_qkv_2d_rope(
+            &qkv, Some(&qkv_b), Some(&qnw), Some(&knw), &yx, &inv_t, nh, hd, hd, false, false, 1e-6,
+        )?;
+        let (gq, gk, gv) = fused_vis_qkv_2d_rope(
+            &qkv.to_device(device)?,
+            Some(&qkv_b.to_device(device)?),
+            Some(&qnw.to_device(device)?),
+            Some(&knw.to_device(device)?),
+            &yx.to_device(device)?,
+            &inv_t.to_device(device)?,
+            nh,
+            hd,
+            hd,
+            false,
+            false,
+            1e-6,
+        )?;
+        let eq = rel_err(&gq.to_device(&Device::Cpu)?, &wq)?;
+        let ek = rel_err(&gk.to_device(&Device::Cpu)?, &wk)?;
+        let ev = rel_err(&gv.to_device(&Device::Cpu)?, &wv)?;
+        Ok(e1.max(e2).max(eq).max(ek).max(ev))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
