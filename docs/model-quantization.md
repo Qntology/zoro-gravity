@@ -118,4 +118,18 @@ target\debug\zorogravity-gguf.exe head %LOCALAPPDATA%\zorogravity\models\zoro\je
 
 ## 피라미드(`recipe: 4/5`) 및 Ternary Bonsai (`Q2_0_G128` + `BF16` 사이드카)
 
-원본 `bf16/`에서 단일 패스로 생성하는 혼합 정밀도 피라미드(`zoro-safe` · `vision-q8+head`)와 `zoro-cpu-kernels::bonsai` 기반 1.58-bit 대칭 삼진 + 블록-128 부호 하다마드 + `BF16` 구제·경계 하이웨이 3단계 합성 증류(`scripts/distill_bonsai.py`, `samples/govgraph/core/examples/bonsai_calib.rs`) 결과 및 커널/ROCm/Vulkan 실측은 [verification.md](verification.md) 를 참고하세요.
+원본 `bf16/`에서 단일 패스로 생성하는 혼합 정밀도 피라미드(`zoro-safe` · `vision-q8+head`)와 `candle-core::quantized::bonsai` 기반 1.58-bit 대칭 삼진 + 블록-128 부호 하다마드 + `BF16` 구제·경계 하이웨이 3단계 합성 증류(`scripts/distill_bonsai.py`, `samples/govgraph/core/examples/bonsai_calib.rs`) 결과 및 커널/ROCm/Vulkan/CUDA 실측은 [verification.md](verification.md) 를 참고하세요.
+
+---
+
+## NVIDIA 옵트인 티어 (`nvfp8` / `nvfp4`, `recipe: 7`)
+
+- **기본 활성 정책**: `load_active_on` 의 기본값은 무손실 `pyramid`(`zoro-safe` / `vision-q8+head`)를 유지합니다.
+- **옵트인 활성화**: `ZOROGRAVITY_NV_TIER=nvfp8` 또는 `ZOROGRAVITY_NV_TIER=nvfp4` 환경 변수로 `active.json["nvidia"]` 슬롯(`nvfp8` ← `ada`/`hopper` 별칭, `nvfp4` ← `blackwell` 별칭)을 선택할 수 있습니다.
+- **텐서 배치 (`pyramid.rs::nv_target`)**:
+  - `gocr-nvfp8`: 텍스트 96개 선형 투영을 `NVFP8`(`E4M3` 16원소 블록 `E8M0` 스케일 + `F32` 텐서 스케일) 사이드카로 인코딩하고, `token_embd` · 어휘 축소 `output.weight` 및 **CogViT 비전 타워(`mmproj-*-pyramid.gguf`) 전체는 `Q8_0` 으로 보호**합니다.
+  - `gocr-nvfp4`: `blk.1..=14.{ffn_gate_up,ffn_down}` 28개 FFN 행렬을 `NVFP4`(`E2M1` 16원소 블록 `FP8` 스케일)로 두고 나머지 주의·경계(`blk.0`, `blk.15`) 투영은 `NVFP8`, CogViT 비전 타워는 `Q8_0` 으로 보호합니다.
+  - `zoro-nvfp8`: 디코더 선형 투영 200개 전체 `NVFP8`.
+  - `zoro-nvfp4`: 중간 Gated DeltaNet `ffn_gate`/`ffn_up` (`(6..26) && i % 4 != 3`, 30개 텐서)을 `NVFP4`, 나머지 경계·주의·잔차 투영은 `NVFP8` 로 보호합니다.
+- **CUDA `M > 8` 실행 경로**: `candle-rocm-vulkan` 에서 `M = 1..8` 디코드는 CUDA 전용 역양자화-내적 커널을 실행하고, `M > 8` 프리필은 네이티브 `W8A8`/`W4A4` Tensor Core MMA 대신 **`W8A16`/`W4A16` Tensor Core cuBLAS GEMM (`sm_80+` `CUDA_R_16BF`, `sm_75` `F16`, `CUBLAS_COMPUTE_32F`)** 로 가속합니다.
+

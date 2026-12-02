@@ -20,8 +20,8 @@ resolver = "2"
 
 [patch.crates-io]
 # 포크의 candle-core · candle-nn 으로 바꿉니다. Qntology/candle-rocm-vulkan 통합 핀을 사용합니다.
-candle-core = { git = "https://github.com/Qntology/candle-rocm-vulkan", rev = "f73415d4d149d7949e8a6a94911af670e4e10f7f" }
-candle-nn = { git = "https://github.com/Qntology/candle-rocm-vulkan", rev = "f73415d4d149d7949e8a6a94911af670e4e10f7f" }
+candle-core = { git = "https://github.com/Qntology/candle-rocm-vulkan", rev = "f4958dfc2714b3a9d25cb503c868e115bd747aad" }
+candle-nn = { git = "https://github.com/Qntology/candle-rocm-vulkan", rev = "f4958dfc2714b3a9d25cb503c868e115bd747aad" }
 
 [profile.dev]
 debug = 0

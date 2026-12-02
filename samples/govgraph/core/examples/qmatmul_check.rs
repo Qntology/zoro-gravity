@@ -29,11 +29,29 @@ fn main() -> Result<()> {
     let dir = args.next().unwrap_or_else(|| model_dir("zoro").display().to_string());
     let dir = Path::new(&dir);
     let device = accel::select_device()?;
+    assert!(verify::layer_norm_trusted(&device), "CUDA layer_norm 검증 실패");
     let active = zorogravity_core::ai::gguf_model::load_active_on(dir, &device)?;
     let (path, sidecar_path) = match args.next() {
         Some(tag) => {
             let name = dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            (dir.join(format!("{name}-{tag}.gguf")), None)
+            let prefixes = [name.as_str(), "GravityOCR", "gocr", "zoro"];
+            let gg = prefixes
+                .iter()
+                .map(|p| dir.join(format!("{p}-{tag}.gguf")))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| dir.join(format!("gocr-{tag}.gguf")));
+            let sc = gg.with_extension("safetensors");
+            let sc = if sc.exists() {
+                Some(sc)
+            } else if tag == "bonsai" {
+                prefixes
+                    .iter()
+                    .map(|p| dir.join(format!("{p}-sidecar-bf16.safetensors")))
+                    .find(|p| p.exists())
+            } else {
+                None
+            };
+            (gg, sc)
         }
         None => (active.path.clone(), active.sidecar.clone()),
     };
@@ -116,7 +134,9 @@ fn main() -> Result<()> {
             .collect();
         bases.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         bases.truncate(2);
-        println!("\n[Bonsai Q2_0_G128 사이드카: {}]", sc_path.display());
+        if !bases.is_empty() {
+            println!("\n[Bonsai Q2_0_G128 사이드카: {}]", sc_path.display());
+        }
         for (name, _) in bases {
             let bw_cpu = sc.load_bonsai(&name, &Device::Cpu)?;
             let bw_dev = sc.load_bonsai(&name, &device)?;
@@ -146,6 +166,63 @@ fn main() -> Result<()> {
                 let cpu_ms = t.elapsed().as_secs_f64() * 1e3 / iters as f64;
                 println!(
                     "{name:<26} [{out_dim}x{in_dim}] BonsaiQ2 행 {rows:>2}: 장치↔CPU {err:.1e} ({}) · 장치 {dev_ms:.3} ms · CPU {cpu_ms:.3} ms",
+                    if ok { "신뢰" } else { "CPU 로 대체" },
+                );
+            }
+        }
+
+        let mut nv_picks: Vec<(String, usize, candle_core::quantized::NvfpFormat)> = sc
+            .nvfp_bases()
+            .iter()
+            .filter_map(|b| {
+                let d = sc.logical_dims(b)?;
+                let fmt = sc.nvfp_format(b)?;
+                Some((b.clone(), d[0] * d[1], fmt))
+            })
+            .collect();
+        // Pick largest NVFP8 and largest NVFP4 if present
+        nv_picks.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut chosen_nv = Vec::new();
+        for want_fmt in [
+            candle_core::quantized::NvfpFormat::Nvfp8,
+            candle_core::quantized::NvfpFormat::Nvfp4,
+        ] {
+            if let Some(item) = nv_picks.iter().find(|x| x.2 == want_fmt) {
+                chosen_nv.push(item.clone());
+            }
+        }
+        if !chosen_nv.is_empty() {
+            println!("\n[NVFP4/NVFP8 사이드카: {}]", sc_path.display());
+        }
+        for (name, _, fmt) in chosen_nv {
+            let nw_cpu = sc.load_nvfp(&name, &Device::Cpu)?;
+            let nw_dev = sc.load_nvfp(&name, &device)?;
+            let (out_dim, in_dim) = (nw_cpu.rows(), nw_cpu.cols());
+            for rows in [1usize, 64] {
+                let x = Tensor::from_vec(verify::det_normal(rows * in_dim, 0x73_0000 + rows as u64), (rows, in_dim), &Device::Cpu)?;
+                let y_ref = nw_cpu.forward(&x)?;
+                let x_dev = x.to_device(&device)?;
+                let op = format!("nvfp/{name}/m{rows}");
+                let ok = verify::trusted(&device, &op, TOL, || {
+                    let y = nw_dev.forward(&x_dev)?.to_device(&Device::Cpu)?;
+                    verify::rel_err(&y, &y_ref)
+                });
+                let y_dev = nw_dev.forward(&x_dev)?.to_device(&Device::Cpu)?;
+                let err = verify::rel_err(&y_dev, &y_ref)?;
+                let iters = if rows == 1 { 50 } else { 10 };
+                let t = Instant::now();
+                for _ in 0..iters {
+                    black_box(nw_dev.forward(&x_dev)?);
+                }
+                black_box(nw_dev.forward(&x_dev)?.to_device(&Device::Cpu)?);
+                let dev_ms = t.elapsed().as_secs_f64() * 1e3 / (iters + 1) as f64;
+                let t = Instant::now();
+                for _ in 0..iters {
+                    black_box(nw_cpu.forward(&x)?);
+                }
+                let cpu_ms = t.elapsed().as_secs_f64() * 1e3 / iters as f64;
+                println!(
+                    "{name:<26} [{out_dim}x{in_dim}] {fmt:?} 행 {rows:>2}: 장치↔CPU {err:.1e} ({}) · 장치 {dev_ms:.3} ms · CPU {cpu_ms:.3} ms",
                     if ok { "신뢰" } else { "CPU 로 대체" },
                 );
             }

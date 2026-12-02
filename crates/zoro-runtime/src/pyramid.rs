@@ -16,7 +16,7 @@
 //! ([`ensure`], 사용할 때 양자화). `candle@b90b12c` 부터 Vulkan 도 `GpuQuant` 로 Q8_0 · Q4_0 · Q4_K · Q5_K · Q6_K 를 장치 VRAM 에서
 //! 직접 곱하므로 ROCm · CUDA · Metal · Vulkan · CPU 모두 피라미드 파일을 씁니다 ([`supports_k_quants`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -24,8 +24,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
+use candle_core::quantized::bonsai::{BONSAI_BLOCK_BYTES, BONSAI_BLOCK_ELEMS};
 use candle_core::quantized::gguf_file::Value;
-use candle_core::quantized::GgmlDType;
+use candle_core::quantized::{encode_nvfp4_rows, encode_nvfp8_rows, GgmlDType};
 use candle_core::Device;
 use serde_json::json;
 
@@ -46,7 +47,8 @@ pub const META_SIDECAR: &str = "blueprint.pyramid.sidecar";
 /// 3: 출력 투영 잘라 내기(`ai::trim`, 잘린 행 버림 · 문자 체계 규칙 · 64 배수),
 /// 4: 한자를 쓰는 언어(ja · zh)면 한자 토큰 전부 (상위 4,096 개만이면 일본어 한자가 간체로 바뀜),
 /// 5: Ternary Bonsai `Q2_0_G128` + Hadamard + `BF16` 데드존 구제 · 경계 하이웨이 사이드카 지원
-pub const RECIPE: u32 = 5;
+/// 6: NVIDIA GPU 세대별(`blackwell`/`hopper`/`ada`/`ampere`/`turing`) `NVFP8`/`NVFP4` 피라미드 및 `Bonsai-NVFP8` 사이드카 압축 지원
+pub const RECIPE: u32 = 6;
 /// 한 번에 읽어 양자화하는 원소 수 (메모리를 묶어 둠)
 const CHUNK_ELEMS: usize = 1 << 22;
 const ALIGN: u64 = 32;
@@ -535,6 +537,81 @@ pub const GOCR_HEAD_Q8: HeadPlan = HeadPlan { kept: Q8_0 };
 /// gocr 배분: 비전만 피라미드(gravity-ocr 측정 배분 + 16 ~ 22 층 · 관문 보호), 언어는 q8 그대로 (비교용, 정확도 손실로 기본 아님)
 pub const GOCR_VISION: Plan = Plan { name: "vision", text: keep, vision: gocr_vision, head: None };
 
+/// NVIDIA GPU 세대별 피라미드 목표 형식 (`GGML` 또는 사이드카 `NVFP8`/`NVFP4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvTarget {
+    Ggml(GgmlDType),
+    Nvfp8,
+    Nvfp4,
+}
+
+pub fn is_nv_plan(name: &str) -> bool {
+    matches!(
+        name,
+        "zoro-nvfp8"
+            | "zoro-nvfp4"
+            | "gocr-nvfp8"
+            | "gocr-nvfp4"
+    )
+}
+
+fn is_gocr_text_linear_role(role: &str) -> bool {
+    matches!(role, "attn_q" | "attn_k" | "attn_v" | "attn_output" | "ffn_gate_up" | "ffn_down")
+}
+
+fn is_gocr_vision_linear_name(name: &str) -> bool {
+    name == "model.visual.downsample.weight"
+        || (name.starts_with("model.visual.merger.") && name.ends_with("proj.weight"))
+        || vision_role(name).is_some_and(|(_, role)| {
+            matches!(role, "attn.qkv" | "attn.proj" | "mlp.gate_proj" | "mlp.up_proj" | "mlp.down_proj")
+        })
+}
+
+fn is_zoro_linear_role(role: &str) -> bool {
+    matches!(
+        role,
+        "attn_q" | "attn_k" | "attn_v" | "attn_output" | "attn_qkv" | "attn_gate" | "ssm_out" | "ffn_gate" | "ffn_up" | "ffn_down"
+    )
+}
+
+fn is_zoro_middle_deltanet_in(i: usize, role: &str) -> bool {
+    (6..26).contains(&i) && i % 4 != 3 && matches!(role, "ffn_gate" | "ffn_up")
+}
+
+/// NVIDIA 배분(`nvfp8` / `nvfp4`)에서 텐서 `name` 의 목표 형식을 돌려줍니다 (`None` 이면 GGUF 원본/기존 dtype 유지).
+pub fn nv_target(plan_name: &str, name: &str) -> Option<NvTarget> {
+    if let Some((i, role)) = block_role(name) {
+        return match plan_name {
+            "zoro-nvfp8" => is_zoro_linear_role(role).then_some(NvTarget::Nvfp8),
+            "zoro-nvfp4" => {
+                if is_zoro_middle_deltanet_in(i, role) {
+                    Some(NvTarget::Nvfp4)
+                } else {
+                    is_zoro_linear_role(role).then_some(NvTarget::Nvfp8)
+                }
+            }
+            "gocr-nvfp8" => is_gocr_text_linear_role(role).then_some(NvTarget::Nvfp8),
+            "gocr-nvfp4" => {
+                if (1..=14).contains(&i) && matches!(role, "ffn_gate_up" | "ffn_down") {
+                    Some(NvTarget::Nvfp4)
+                } else {
+                    is_gocr_text_linear_role(role).then_some(NvTarget::Nvfp8)
+                }
+            }
+            _ => None,
+        };
+    }
+
+    if is_gocr_vision_linear_name(name) {
+        return match plan_name {
+            // CogViT 비전 계층(blocks.0..=23, downsample, merger)은 다국어 OCR 정밀도 보호를 위해 Q8_0 유지
+            "gocr-nvfp8" | "gocr-nvfp4" => Some(NvTarget::Ggml(Q8_0)),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// 이름으로 고르는 gocr 배분 (`examples/quant_screen.rs` · `examples/pyramid.rs`). 앞에 `txt:` · `vis:` 를 붙이면 그 부분만 바꿉니다 (quant_screen).
 pub fn gocr_plan(name: &str) -> Option<Plan> {
     let p = |name, text: Rule, vision: Rule, head| Plan { name, text, vision, head };
@@ -549,6 +626,8 @@ pub fn gocr_plan(name: &str) -> Option<Plan> {
         "vision-q6+head" => p("vision-q6+head", keep, gocr_vision_q6, Some(GOCR_HEAD_Q8)),
         "bonsai+head" => p("bonsai+head", gocr_bonsai_text, gocr_bonsai_vision, Some(GOCR_HEAD_Q8)),
         "bonsai-text+head" => p("bonsai-text+head", gocr_bonsai_text, gocr_vision_q8, Some(GOCR_HEAD_Q8)),
+        "gocr-nvfp8" => p("gocr-nvfp8", keep, gocr_vision_q8, Some(GOCR_HEAD_Q8)),
+        "gocr-nvfp4" => p("gocr-nvfp4", keep, gocr_vision_q8, Some(GOCR_HEAD_Q8)),
         "head" => p("head", keep, keep, Some(GOCR_HEAD_Q8)),
         "f32" => p("f32", gocr_text_f32_all, keep, None),
         "f32+vision" => p("f32+vision", gocr_text_f32_all, gocr_vision, None),
@@ -697,7 +776,16 @@ fn zoro_bonsai_hybrid_text(name: &str) -> Option<GgmlDType> {
 
 /// Zoro-1 / Zoro / GravityOCR Ternary Bonsai 배분 여부
 pub fn is_bonsai_plan(name: &str) -> bool {
-    matches!(name, "zoro-bonsai" | "zoro-bonsai-safe" | "zoro-bonsai-hybrid" | "bonsai+head" | "bonsai-text+head")
+    matches!(
+        name,
+        "zoro-bonsai"
+            | "zoro-bonsai-safe"
+            | "zoro-bonsai-hybrid"
+            | "zoro-bonsai-nvfp8"
+            | "bonsai+head"
+            | "bonsai-text+head"
+            | "gocr-bonsai-nvfp8"
+    )
 }
 
 /// 해당 배분에서 `tensor_name` 이 Ternary Bonsai 로 사이드카에 저장되는 경우 데드존 구제 랭크 `Some(r)` 를 돌려줍니다.
@@ -721,7 +809,7 @@ pub fn bonsai_rescue_rank(plan: &Plan, tensor_name: &str) -> Option<usize> {
             }
             matches!(role, "ffn_gate" | "ffn_up" | "ffn_down").then_some(8)
         }
-        "zoro-bonsai-hybrid" => {
+        "zoro-bonsai-hybrid" | "zoro-bonsai-nvfp8" => {
             let (i, role) = block_role(tensor_name)?;
             if !(6..26).contains(&i) || i % 4 == 3 {
                 return None;
@@ -741,7 +829,7 @@ pub fn bonsai_rescue_rank(plan: &Plan, tensor_name: &str) -> Option<usize> {
             }
             None
         }
-        "bonsai-text+head" => {
+        "bonsai-text+head" | "gocr-bonsai-nvfp8" => {
             let (i, role) = block_role(tensor_name)?;
             ((1..=14).contains(&i) && matches!(role, "ffn_gate_up" | "ffn_down")).then_some(12)
         }
@@ -752,8 +840,12 @@ pub fn bonsai_rescue_rank(plan: &Plan, tensor_name: &str) -> Option<usize> {
 /// 해당 Bonsai 배분의 경계 `BF16` 하이웨이 `(층 번호, 병목 차원)` 목록
 pub fn bonsai_highways(plan: &Plan) -> &'static [(usize, usize)] {
     match plan.name {
-        "zoro-bonsai" | "zoro-bonsai-safe" | "zoro-bonsai-hybrid" => &[(7, 64), (11, 64), (15, 64), (19, 64), (23, 64), (27, 64), (31, 64)],
-        "bonsai+head" | "bonsai-text+head" => &[(3, 48), (7, 48), (11, 48), (14, 48), (15, 48)],
+        "zoro-bonsai" | "zoro-bonsai-safe" | "zoro-bonsai-hybrid" | "zoro-bonsai-nvfp8" => {
+            &[(7, 64), (11, 64), (15, 64), (19, 64), (23, 64), (27, 64), (31, 64)]
+        }
+        "bonsai+head" | "bonsai-text+head" | "gocr-bonsai-nvfp8" => {
+            &[(3, 48), (7, 48), (11, 48), (14, 48), (15, 48)]
+        }
         _ => &[],
     }
 }
@@ -773,6 +865,8 @@ pub fn zoro_plan(name: &str) -> Option<Plan> {
         "zoro-bonsai" => p("zoro-bonsai", zoro_bonsai_text, None),
         "zoro-bonsai-safe" => p("zoro-bonsai-safe", zoro_bonsai_safe_text, None),
         "zoro-bonsai-hybrid" => p("zoro-bonsai-hybrid", zoro_bonsai_hybrid_text, None),
+        "zoro-nvfp8" => p("zoro-nvfp8", keep, None),
+        "zoro-nvfp4" => p("zoro-nvfp4", keep, None),
         _ => return None,
     })
 }
@@ -1062,10 +1156,421 @@ pub fn needs_original(model_dir: &Path, model: &str, plan: &Plan) -> Result<bool
     Ok(any)
 }
 
+/// NVIDIA 배분 이름의 파일 접미사 태그
+pub fn nv_tag(plan_name: &str) -> &'static str {
+    match plan_name {
+        "zoro-nvfp8" | "gocr-nvfp8" => "nvfp8",
+        "zoro-nvfp4" | "gocr-nvfp4" => "nvfp4",
+        _ => "nv",
+    }
+}
+
+/// `active.json["nvidia"]` 에 기록할 티어 키
+pub fn nv_tier_key(plan_name: &str) -> Option<&'static str> {
+    match plan_name {
+        "zoro-nvfp8" | "gocr-nvfp8" => Some("nvfp8"),
+        "zoro-nvfp4" | "gocr-nvfp4" => Some("nvfp4"),
+        _ => None,
+    }
+}
+
+fn bf16_bytes_to_nvfp8_entries(
+    base: &str,
+    rows: usize,
+    cols: usize,
+    bf16_bytes: &[u8],
+    out: &mut HashMap<String, (String, Vec<usize>, Vec<u8>)>,
+) -> Result<()> {
+    let vals: Vec<f32> = bf16_bytes
+        .chunks_exact(2)
+        .map(|b| half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+        .collect();
+    let enc = encode_nvfp8_rows(&vals, cols, None)?;
+    let mut s2 = Vec::with_capacity(rows * 4);
+    for s in enc.rscale {
+        s2.extend_from_slice(&s.to_le_bytes());
+    }
+    out.insert(format!("{base}.weight_packed"), ("F8_E4M3".into(), vec![rows, cols], enc.qdata));
+    out.insert(format!("{base}.weight_scale_2"), ("F32".into(), vec![rows], s2));
+    Ok(())
+}
+
+/// NVIDIA 세대별 `NVFP8`/`NVFP4` 피라미드 및 (선택적) 증류 `Bonsai` 병합 + `NVFP8` 사이드카 압축 빌더.
+///
+/// 8 GB RAM 환경에서도 동작하도록 `.safetensors` 출력은 텐서 하나씩 스트리밍 인코딩(`write_safetensors_streaming`)합니다.
+pub fn build_nv_with_merge(
+    model_dir: &Path,
+    model: &str,
+    plan: &Plan,
+    corpus: &[String],
+    imatrix: Option<Arc<Imatrix>>,
+    merge_bonsai: Option<&Path>,
+    out_dir: Option<&Path>,
+    log: &mut dyn FnMut(&str),
+) -> Result<Vec<Built>> {
+    let family = Family::of(model).ok_or_else(|| anyhow!("모르는 모델 {model}"))?;
+    let mut record = read_record(model_dir)?;
+    let file_name = record_file(&record)?;
+    let src = Arc::new(WeightFile::open(&model_dir.join(&file_name))?);
+    let original = match Original::find(model_dir, family) {
+        Some(o) => Some(Arc::new(o?)),
+        None => None,
+    };
+    let material = if original.is_some() { "bf16" } else { "stored" };
+    let arch = src.meta_str("general.architecture")?.to_string();
+    let t0 = Instant::now();
+    let dest = out_dir.unwrap_or(model_dir);
+    std::fs::create_dir_all(dest)?;
+
+    let vision_src: Option<(String, Arc<WeightFile>)> = match record["mmproj"].as_str() {
+        Some(m) => Some((m.to_string(), Arc::new(WeightFile::open(&model_dir.join(m))?))),
+        None => None,
+    };
+
+    let mut extra = vec![
+        (META_PLAN.to_string(), Value::String(plan.name.to_string())),
+        (META_SOURCE.to_string(), Value::String(material.to_string())),
+        (META_RECIPE.to_string(), Value::U32(RECIPE)),
+        ("blueprint.pyramid.imatrix".to_string(), Value::U32(imatrix.as_ref().map_or(0, |m| m.len() as u32))),
+    ];
+    let head = match plan.head {
+        Some(hp) => {
+            let source = head_source(model);
+            if source != "output.weight" {
+                bail!("{model} 은 묶인 임베딩이라 출력 투영을 파일로 자르지 않습니다 (실행할 때 행 보기, ai::trim)");
+            }
+            let vocab = src.info(source)?.dims[0];
+            let tokenizer = ModelTokenizer::from_file(&model_dir.join("tokenizer.json"))?;
+            let kept = super::trim::select(vocab, &tokenizer, corpus, super::trim::TrimRule::Full, super::trim::Langs::all(), None)?;
+            let (total, missing) = super::trim::coverage(&tokenizer, &kept.ids, corpus)?;
+            log(&format!("[NV-피라미드] 출력 투영 {vocab} 행 → 남김 {}, 도메인 글 토큰 {total} 중 잘린 행 {missing}", kept.summary()));
+            extra.push((format!("{arch}.head.ids"), Value::Array(kept.ids.iter().map(|&i| Value::U32(i)).collect())));
+            Some((source, kept.ids, hp))
+        }
+        None => None,
+    };
+
+    let stem = file_name.trim_end_matches(".gguf").replace("-q8", "");
+    let tag = nv_tag(plan.name);
+    let sidecar_name = format!("{stem}-{tag}.safetensors");
+    extra.push((META_SIDECAR.to_string(), Value::String(sidecar_name.clone())));
+
+    let mut merged_bonsai_bases: HashSet<String> = HashSet::new();
+    let mut pre_entries: HashMap<String, (String, Vec<usize>, Vec<u8>)> = HashMap::new();
+    let mut bonsai_bytes_total = 0u64;
+
+    if let Some(mp) = merge_bonsai {
+        let sc = super::bonsai::BonsaiSidecar::open(mp)?;
+        for b in sc.bonsai_bases() {
+            merged_bonsai_bases.insert(b.clone());
+        }
+        let (owned, compressed, src_b, dst_b, max_rel) = super::bonsai::export_sidecar_entries_nvfp8(mp)?;
+        for (n, dt, sh, bytes) in owned {
+            if n.ends_with(".bonsai.blocks") || n.ends_with(".bonsai.sign") {
+                bonsai_bytes_total += bytes.len() as u64;
+            }
+            pre_entries.insert(n, (dt, sh, bytes));
+        }
+        log(&format!(
+            "[NV-Bonsai] {} 병합 (삼진 {}개, BF16->NVFP8 {}개 압축 {:.2}->{:.2} MiB, 최대상대오차 {:.5})",
+            mp.display(),
+            merged_bonsai_bases.len(),
+            compressed,
+            src_b as f64 / (1u64 << 20) as f64,
+            dst_b as f64 / (1u64 << 20) as f64,
+            max_rel
+        ));
+    } else if is_bonsai_plan(plan.name) {
+        let encode_file_bonsai = |f: &Arc<WeightFile>,
+                                  merged: &mut HashSet<String>,
+                                  pre: &mut HashMap<String, (String, Vec<usize>, Vec<u8>)>,
+                                  b_bytes: &mut u64|
+         -> Result<()> {
+            for name in f.names() {
+                if let Some(rank) = bonsai_rescue_rank(plan, &name) {
+                    let meta = f.info(&name)?;
+                    let (rows, cols) = rows_cols(&meta.dims);
+                    check_material(f, original.as_deref(), std::slice::from_ref(&name))?;
+                    let w = material_rows(f, &name, original.as_deref(), 0, rows)?;
+                    let im = imatrix.as_ref().and_then(|m| m.get(&name)).map(Vec::as_slice);
+                    let enc = super::bonsai::encode_matrix_stage0(&w, rows, cols, &name, im, rank)?;
+                    let nb = cols / BONSAI_BLOCK_ELEMS;
+                    *b_bytes += (enc.blocks.len() + enc.sign.len()) as u64;
+                    pre.insert(format!("{name}.bonsai.blocks"), ("U8".into(), vec![rows, nb * BONSAI_BLOCK_BYTES], enc.blocks));
+                    pre.insert(format!("{name}.bonsai.sign"), ("U8".into(), vec![cols / 8], enc.sign));
+                    if rank > 0 {
+                        bf16_bytes_to_nvfp8_entries(&format!("{name}.bonsai.rescue_a"), rank, cols, &enc.rescue_a_bf16, pre)?;
+                        bf16_bytes_to_nvfp8_entries(&format!("{name}.bonsai.rescue_b"), rows, rank, &enc.rescue_b_bf16, pre)?;
+                    }
+                    merged.insert(name);
+                }
+            }
+            Ok(())
+        };
+        encode_file_bonsai(&src, &mut merged_bonsai_bases, &mut pre_entries, &mut bonsai_bytes_total)?;
+        if let Some((_, ref vs)) = vision_src {
+            encode_file_bonsai(vs, &mut merged_bonsai_bases, &mut pre_entries, &mut bonsai_bytes_total)?;
+        }
+        let hidden = src.meta_usize(&format!("{arch}.embedding_length"))? as usize;
+        for &(blk_idx, bn) in bonsai_highways(plan) {
+            bf16_bytes_to_nvfp8_entries(&format!("blk.{blk_idx}.bonsai_highway.down"), bn, hidden, &vec![0u8; bn * hidden * 2], &mut pre_entries)?;
+            bf16_bytes_to_nvfp8_entries(&format!("blk.{blk_idx}.bonsai_highway.up"), hidden, bn, &vec![0u8; hidden * bn * 2], &mut pre_entries)?;
+        }
+    }
+
+    let mut nvfp_plan: BTreeMap<String, (bool, usize, usize, NvTarget)> = BTreeMap::new();
+    let mut collect_nvfp = |is_vision: bool, f: &Arc<WeightFile>| -> Result<()> {
+        for name in f.names() {
+            if merged_bonsai_bases.contains(&name) || name == "token_embd.weight" || name == "output.weight" {
+                continue;
+            }
+            if let Some((hs, _, _)) = &head {
+                if name == *hs {
+                    continue;
+                }
+            }
+            let meta = f.info(&name)?;
+            if meta.dims.len() < 2 {
+                continue;
+            }
+            let (rows, cols) = rows_cols(&meta.dims);
+            let target = match nv_target(plan.name, &name) {
+                Some(NvTarget::Nvfp4) if cols.is_multiple_of(16) => NvTarget::Nvfp4,
+                Some(NvTarget::Nvfp4 | NvTarget::Nvfp8) if cols.is_multiple_of(8) => NvTarget::Nvfp8,
+                _ => continue,
+            };
+            nvfp_plan.insert(name, (is_vision, rows, cols, target));
+        }
+        Ok(())
+    };
+    collect_nvfp(false, &src)?;
+    if let Some((_, ref vs)) = vision_src {
+        collect_nvfp(true, vs)?;
+    }
+
+    let head_name = plan.head.filter(|hp| head_requantizes(&src, model, hp)).map(|_| head_source(model));
+    let mut text_check_names = changed(&src, plan.text, head_name);
+    for (n, &(is_vis, ..)) in &nvfp_plan {
+        if !is_vis && !text_check_names.contains(n) {
+            text_check_names.push(n.clone());
+        }
+    }
+    let (o_n, s_n, worst) = check_material(&src, original.as_deref(), &text_check_names)?;
+    log(&format!(
+        "[NV-피라미드] {model} {} · 언어 재료: 원본 {o_n} · 저장값 {s_n} · NV {}개 · Bonsai {}개 (최대 상대오차 {worst:.4})",
+        plan.name,
+        nvfp_plan.values().filter(|v| !v.0).count(),
+        merged_bonsai_bases.len(),
+    ));
+
+    let mut built = Vec::new();
+    let text_tensors = plan_file_with(
+        &src,
+        original.as_ref(),
+        plan.text,
+        head.as_ref().map(|(s, ids, hp)| (*s, ids.as_slice(), *hp)),
+        imatrix.as_ref(),
+        &|n| merged_bonsai_bases.contains(n) || nvfp_plan.get(n).is_some_and(|&(is_vis, ..)| !is_vis),
+    )?;
+    let text_types = by_type(&text_tensors);
+    let text_path = dest.join(format!("{stem}-{tag}.gguf"));
+    log(&format!("[NV-피라미드] {} 쓰는 중 ({} GGUF 텐서)", text_path.display(), text_tensors.len()));
+    let text_bytes = write_gguf(&text_path, &metadata_with(&src, extra.clone()), text_tensors)?;
+    built.push(Built { path: text_path.clone(), bytes: text_bytes, by_type: text_types });
+    let text_file = text_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+
+    let mut mmproj_name = record["mmproj"].as_str().map(str::to_string);
+    if let Some((ref m, ref vision)) = vision_src {
+        let mut vis_check = changed(vision, plan.vision, None);
+        let mut nvfp_vis_n = 0usize;
+        for (n, &(is_vis, ..)) in &nvfp_plan {
+            if is_vis {
+                nvfp_vis_n += 1;
+                if !vis_check.contains(n) {
+                    vis_check.push(n.clone());
+                }
+            }
+        }
+        let bonsai_vis_n = vision.names().into_iter().filter(|n| merged_bonsai_bases.contains(n)).count();
+        if vis_check.is_empty() && nvfp_vis_n == 0 && bonsai_vis_n == 0 {
+            log(&format!("[NV-피라미드] 비전은 그대로입니다 ({m})"));
+        } else {
+            let (vo, vs_n, vworst) = check_material(vision, original.as_deref(), &vis_check)?;
+            log(&format!(
+                "[NV-피라미드] 비전 재료: 원본 {vo} · 저장값 {vs_n} · NV {nvfp_vis_n}개 · Bonsai {bonsai_vis_n}개 (최대 상대오차 {vworst:.4})"
+            ));
+            let vtensors = plan_file_with(
+                vision,
+                original.as_ref(),
+                plan.vision,
+                None,
+                imatrix.as_ref(),
+                &|n| merged_bonsai_bases.contains(n) || nvfp_plan.get(n).is_some_and(|&(is_vis, ..)| is_vis),
+            )?;
+            let vtypes = by_type(&vtensors);
+            let vname = if m.contains("-bf16") {
+                m.replace("-bf16", &format!("-{tag}"))
+            } else {
+                format!("{}-{tag}.gguf", m.trim_end_matches(".gguf"))
+            };
+            let vpath = dest.join(&vname);
+            log(&format!("[NV-피라미드] {} 쓰는 중 ({} GGUF 텐서)", vpath.display(), vtensors.len()));
+            let vextra = vec![
+                (META_PLAN.to_string(), Value::String(plan.name.to_string())),
+                (META_SOURCE.to_string(), Value::String(material.to_string())),
+                (META_RECIPE.to_string(), Value::U32(RECIPE)),
+                (META_SIDECAR.to_string(), Value::String(sidecar_name.clone())),
+            ];
+            let vbytes = write_gguf(&vpath, &metadata_with(vision, vextra), vtensors)?;
+            built.push(Built { path: vpath, bytes: vbytes, by_type: vtypes });
+            mmproj_name = Some(vname);
+        }
+    }
+
+    let mut headers: Vec<super::bonsai::StreamingStHeader> = pre_entries
+        .iter()
+        .map(|(name, (dtype, shape, bytes))| super::bonsai::StreamingStHeader {
+            name: name.clone(),
+            dtype: dtype.clone(),
+            shape: shape.clone(),
+            byte_len: bytes.len(),
+        })
+        .collect();
+    let (mut nvfp8_bytes, mut nvfp4_bytes) = (0u64, 0u64);
+    for (name, &(_, rows, cols, target)) in &nvfp_plan {
+        match target {
+            NvTarget::Nvfp4 => {
+                let p_len = rows * (cols / 2);
+                let bs_len = rows * (cols / 16);
+                let r_len = rows * 4;
+                nvfp4_bytes += (p_len + bs_len + r_len) as u64;
+                headers.push(super::bonsai::StreamingStHeader { name: format!("{name}.weight_packed"), dtype: "U8".into(), shape: vec![rows, cols / 2], byte_len: p_len });
+                headers.push(super::bonsai::StreamingStHeader { name: format!("{name}.weight_scale"), dtype: "F8_E4M3".into(), shape: vec![rows, cols / 16], byte_len: bs_len });
+                headers.push(super::bonsai::StreamingStHeader { name: format!("{name}.weight_scale_2"), dtype: "F32".into(), shape: vec![rows], byte_len: r_len });
+            }
+            NvTarget::Nvfp8 => {
+                let p_len = rows * cols;
+                let r_len = rows * 4;
+                nvfp8_bytes += (p_len + r_len) as u64;
+                headers.push(super::bonsai::StreamingStHeader { name: format!("{name}.weight_packed"), dtype: "F8_E4M3".into(), shape: vec![rows, cols], byte_len: p_len });
+                headers.push(super::bonsai::StreamingStHeader { name: format!("{name}.weight_scale_2"), dtype: "F32".into(), shape: vec![rows], byte_len: r_len });
+            }
+            NvTarget::Ggml(_) => {}
+        }
+    }
+
+    let sc_path = dest.join(&sidecar_name);
+    let mut cached: Option<(String, candle_core::quantized::NvfpEncodedParts)> = None;
+    let sc_bytes = super::bonsai::write_safetensors_streaming(&sc_path, &headers, |entry_name, writer| {
+        if let Some((_, _, bytes)) = pre_entries.get(entry_name) {
+            writer.write_all(bytes)?;
+            return Ok(());
+        }
+        let (base, kind) = if let Some(b) = entry_name.strip_suffix(".weight_packed") {
+            (b, "packed")
+        } else if let Some(b) = entry_name.strip_suffix(".weight_scale_2") {
+            (b, "scale2")
+        } else if let Some(b) = entry_name.strip_suffix(".weight_scale") {
+            (b, "scale")
+        } else {
+            bail!("unexpected streaming safetensors entry: {entry_name}");
+        };
+        let &(is_vis, rows, cols, target) = nvfp_plan
+            .get(base)
+            .ok_or_else(|| anyhow!("missing nvfp plan entry for {base}"))?;
+        if cached.as_ref().is_none_or(|(b, _)| b != base) {
+            cached = None;
+            let mat_file = if is_vis {
+                &vision_src.as_ref().ok_or_else(|| anyhow!("missing vision file"))?.1
+            } else {
+                &src
+            };
+            let w = material_rows(mat_file, base, original.as_deref(), 0, rows)?;
+            let im = imatrix
+                .as_ref()
+                .and_then(|m| m.get(base))
+                .map(Vec::as_slice)
+                .filter(|imp| imp.len() == cols);
+            let parts = match target {
+                NvTarget::Nvfp4 => encode_nvfp4_rows(&w, cols, im)?,
+                NvTarget::Nvfp8 => encode_nvfp8_rows(&w, cols, im)?,
+                NvTarget::Ggml(_) => bail!("unexpected GGML target for {base}"),
+            };
+            cached = Some((base.to_string(), parts));
+        }
+        let parts = &cached.as_ref().expect("cached parts").1;
+        match kind {
+            "packed" => writer.write_all(&parts.qdata)?,
+            "scale" => {
+                let bs = parts.bscale.as_deref().ok_or_else(|| anyhow!("missing bscale for {base}"))?;
+                writer.write_all(bs)?;
+            }
+            "scale2" => {
+                let mut buf = Vec::with_capacity(parts.rscale.len() * 4);
+                for &s in &parts.rscale {
+                    buf.extend_from_slice(&s.to_le_bytes());
+                }
+                writer.write_all(&buf)?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    })?;
+    drop(cached);
+
+    let mut sc_types = Vec::new();
+    if nvfp8_bytes > 0 {
+        sc_types.push(("NVFP8".into(), nvfp8_bytes));
+    }
+    if nvfp4_bytes > 0 {
+        sc_types.push(("NVFP4".into(), nvfp4_bytes));
+    }
+    if bonsai_bytes_total > 0 {
+        sc_types.push(("BonsaiQ2".into(), bonsai_bytes_total));
+    }
+    let other_sc = sc_bytes.saturating_sub(nvfp8_bytes + nvfp4_bytes + bonsai_bytes_total);
+    if other_sc > 0 {
+        sc_types.push(("BonsaiSidecar".into(), other_sc));
+    }
+    log(&format!(
+        "[NV-피라미드] sidecar {} ({:.2} MB, {} 엔트리)",
+        sc_path.display(),
+        sc_bytes as f64 / (1u64 << 20) as f64,
+        headers.len()
+    ));
+    built.push(Built { path: sc_path, bytes: sc_bytes, by_type: sc_types });
+
+    if out_dir.is_none() {
+        let secs = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+        if let Some(tier) = nv_tier_key(plan.name) {
+            let mut nv_map = record.get("nvidia").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+            nv_map.insert(
+                tier.into(),
+                json!({
+                    "plan": plan.name,
+                    "file": text_file,
+                    "mmproj": mmproj_name,
+                    "sidecar": sidecar_name,
+                    "source": file_name,
+                    "material": material,
+                    "recipe": RECIPE,
+                    "seconds": secs,
+                }),
+            );
+            record["nvidia"] = serde_json::Value::Object(nv_map);
+            std::fs::write(model_dir.join("active.json"), serde_json::to_string_pretty(&record)?)?;
+        }
+    }
+    Ok(built)
+}
+
 /// 피라미드 파일을 만듭니다: 모델 폴더의 q8 파일 · mmproj 가 구조 · 메타데이터 · 바꾸지 않는 텐서를, 원본 BF16 (`bf16/`) 이 바꾸는 텐서의 재료를 줍니다.
 /// `out_dir` 이 없으면 모델 폴더에 쓰고 `active.json` 의 `pyramid` 에 적습니다 (있으면 그 폴더에 쓰기만, 측정용).
 /// `corpus` 는 잘라 둘 출력 투영의 남길 행을 고르는 글, `imatrix` 가 있으면 K 형식을 그 열 가중으로 양자화합니다 (없는 텐서는 균일 가중).
 pub fn build(model_dir: &Path, model: &str, plan: &Plan, corpus: &[String], imatrix: Option<Arc<Imatrix>>, out_dir: Option<&Path>, log: &mut dyn FnMut(&str)) -> Result<Vec<Built>> {
+    if is_nv_plan(plan.name) {
+        return build_nv_with_merge(model_dir, model, plan, corpus, imatrix, None, out_dir, log);
+    }
     let family = Family::of(model).ok_or_else(|| anyhow!("모르는 모델 {model}"))?;
     let mut record = read_record(model_dir)?;
     let file_name = record_file(&record)?;
@@ -1123,8 +1628,8 @@ pub fn build(model_dir: &Path, model: &str, plan: &Plan, corpus: &[String], imat
                 let w = material_rows(file_src, &name, original.as_deref(), 0, rows)?;
                 let im = imatrix.as_ref().and_then(|m| m.get(&name)).map(Vec::as_slice);
                 let enc = super::bonsai::encode_matrix_stage0(&w, rows, cols, &name, im, rank)?;
-                let nb = cols / zoro_cpu_kernels::bonsai::BLOCK_ELEMS;
-                sidecar_entries.push((format!("{name}.bonsai.blocks"), "U8".into(), vec![rows, nb * zoro_cpu_kernels::bonsai::BLOCK_BYTES], enc.blocks));
+                let nb = cols / BONSAI_BLOCK_ELEMS;
+                sidecar_entries.push((format!("{name}.bonsai.blocks"), "U8".into(), vec![rows, nb * BONSAI_BLOCK_BYTES], enc.blocks));
                 sidecar_entries.push((format!("{name}.bonsai.sign"), "U8".into(), vec![cols / 8], enc.sign));
                 if rank > 0 {
                     sidecar_entries.push((format!("{name}.bonsai.rescue_a"), "BF16".into(), vec![rank, cols], enc.rescue_a_bf16));
@@ -1603,5 +2108,91 @@ mod tests {
         }
         assert_eq!(gocr_plan(DEFAULT_GOCR_PLAN).map(|p| p.name), Some(DEFAULT_GOCR_PLAN));
         assert_eq!(zoro_plan(DEFAULT_ZORO_PLAN).map(|p| p.name), Some(DEFAULT_ZORO_PLAN));
+    }
+
+    #[test]
+    fn nv_targets_and_streaming_builder_round_trip() -> Result<()> {
+        for name in ["zoro-nvfp8", "zoro-nvfp4"] {
+            assert!(is_nv_plan(name), "{name}");
+            assert_eq!(zoro_plan(name).map(|p| p.name), Some(name));
+        }
+        for name in ["gocr-nvfp8", "gocr-nvfp4"] {
+            assert!(is_nv_plan(name), "{name}");
+            assert_eq!(gocr_plan(name).map(|p| p.name), Some(name));
+        }
+
+        assert_eq!(nv_target("zoro-nvfp4", "blk.10.ffn_gate.weight"), Some(NvTarget::Nvfp4));
+        assert_eq!(nv_target("zoro-nvfp4", "blk.10.ffn_down.weight"), Some(NvTarget::Nvfp8));
+        assert_eq!(nv_target("zoro-nvfp4", "blk.11.ffn_gate.weight"), Some(NvTarget::Nvfp8));
+        assert_eq!(nv_target("zoro-nvfp8", "blk.10.ffn_gate.weight"), Some(NvTarget::Nvfp8));
+
+        assert_eq!(nv_target("gocr-nvfp8", "blk.5.ffn_gate_up.weight"), Some(NvTarget::Nvfp8));
+        assert_eq!(nv_target("gocr-nvfp4", "blk.5.ffn_gate_up.weight"), Some(NvTarget::Nvfp4));
+        assert_eq!(nv_target("gocr-nvfp4", "blk.5.ffn_down.weight"), Some(NvTarget::Nvfp4));
+        assert_eq!(nv_target("gocr-nvfp4", "model.visual.blocks.5.mlp.gate_proj.weight"), Some(NvTarget::Ggml(Q8_0)));
+        assert_eq!(nv_target("gocr-nvfp4", "model.visual.blocks.0.mlp.gate_proj.weight"), Some(NvTarget::Ggml(Q8_0)));
+        assert_eq!(nv_target("gocr-nvfp4", "model.visual.blocks.18.mlp.gate_proj.weight"), Some(NvTarget::Ggml(Q8_0)));
+        assert_eq!(nv_target("gocr-nvfp4", "model.visual.downsample.weight"), Some(NvTarget::Ggml(Q8_0)));
+        assert_eq!(nv_target("gocr-nvfp4", "model.visual.merger.proj.weight"), Some(NvTarget::Ggml(Q8_0)));
+
+        let dir = TempDir::new("pyr-nv-stream");
+        let bf = |v: Vec<f32>, s: f32| -> Vec<f32> { v.iter().map(|x| half::bf16::from_f32(x * s).to_f32()).collect() };
+        let q = bf(det_normal(16 * 512, 1), 0.02);
+        let gu = bf(det_normal(16 * 256, 2), 0.02);
+        let head = bf(det_normal(10 * 256, 4), 0.05);
+        let t = |v: &[f32], rows: usize, cols: usize| Tensor::from_vec(v.to_vec(), (rows, cols), &Device::Cpu).unwrap();
+        let src_path = dir.0.join("src-q8.gguf");
+        write_test_gguf(
+            &src_path,
+            &[
+                ("general.architecture", Value::String("gocr".into())),
+                ("gocr.embedding_length", Value::U32(256)),
+                ("gocr.block_count", Value::U32(2)),
+                ("gocr.vocab_size", Value::U32(10)),
+            ],
+            &[
+                ("blk.0.attn_q.weight".into(), t(&q, 16, 512), GgmlDType::Q8_0),
+                ("blk.1.ffn_gate_up.weight".into(), t(&gu, 16, 256), GgmlDType::Q8_0),
+                ("blk.0.attn_norm.weight".into(), Tensor::from_vec(det_normal(512, 3), 512, &Device::Cpu).unwrap(), GgmlDType::F32),
+                ("output.weight".into(), t(&head, 10, 256), GgmlDType::Q8_0),
+            ],
+        )?;
+        std::fs::create_dir_all(dir.0.join("bf16"))?;
+        write_st(
+            &dir.0.join("bf16/model.safetensors"),
+            &[
+                ("model.language_model.layers.0.self_attn.q_proj.weight", vec![16, 512], q.clone()),
+                ("model.language_model.layers.1.mlp.gate_up_proj.weight", vec![16, 256], gu.clone()),
+                ("lm_head.weight", vec![10, 256], head),
+            ],
+        );
+        std::fs::write(
+            dir.0.join("active.json"),
+            serde_json::to_string_pretty(&json!({
+                "model": "GravityOCR-KO",
+                "active": "Q8_0",
+                "file": "src-q8.gguf",
+                "mmproj": serde_json::Value::Null
+            }))?,
+        )?;
+
+        let out_dir = dir.0.join("out");
+        let plan_nv4 = Plan { head: None, ..gocr_plan("gocr-nvfp4").unwrap() };
+        let built = build_nv_with_merge(&dir.0, "gocr", &plan_nv4, &[], None, None, Some(&out_dir), &mut |_| {})?;
+        assert_eq!(built.len(), 2);
+        let nv4_gguf = WeightFile::open(&out_dir.join("src-nvfp4.gguf"))?;
+        assert!(!nv4_gguf.has("blk.0.attn_q.weight"), "NVFP8 tensor moved to companion safetensors");
+        assert!(!nv4_gguf.has("blk.1.ffn_gate_up.weight"), "NVFP4 tensor moved to companion safetensors");
+        assert!(nv4_gguf.has("blk.0.attn_norm.weight"));
+        assert!(nv4_gguf.has("output.weight"), "head kept in GGUF");
+
+        let sc = crate::bonsai::BonsaiSidecar::open(&out_dir.join("src-nvfp4.safetensors"))?;
+        assert!(sc.has_nvfp("blk.0.attn_q.weight"));
+        assert!(sc.has_nvfp("blk.1.ffn_gate_up.weight"));
+        let w0 = sc.load_nvfp("blk.0.attn_q.weight", &Device::Cpu)?;
+        let w1 = sc.load_nvfp("blk.1.ffn_gate_up.weight", &Device::Cpu)?;
+        assert_eq!(w0.format(), candle_core::quantized::NvfpFormat::Nvfp8);
+        assert_eq!(w1.format(), candle_core::quantized::NvfpFormat::Nvfp4);
+        Ok(())
     }
 }

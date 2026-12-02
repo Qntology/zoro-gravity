@@ -4,7 +4,13 @@
 //! 장치가 없거나 기능이 빠졌으면 다음 후보로 넘어가고, 열기에 실패한 이유는 한 줄로 남깁니다.
 
 use anyhow::{Result, anyhow, bail};
+pub use candle_core::accel::NvidiaGen;
 use candle_core::{DType, Device};
+
+/// CUDA 장치의 NVIDIA GPU 세대(`blackwell`, `hopper`, `ada`, `ampere`, `turing`)를 돌려줍니다.
+pub fn nvidia_gen(device: &Device) -> Option<NvidiaGen> {
+    device.nvidia_gen()
+}
 
 /// 장치 선택 환경 변수: `auto`(기본) · `cuda` · `rocm` · `metal` · `vulkan` · `cpu`
 pub const DEVICE_ENV: &str = "ZOROGRAVITY_DEVICE";

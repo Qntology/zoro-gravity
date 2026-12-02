@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
 use candle_core::quantized::ggml_file::qtensor_from_ggml;
-use candle_core::quantized::QMatMul;
+use candle_core::quantized::{NvfpWeight, QMatMul};
 use candle_core::{DType, Device, Module, Tensor};
 use serde_json::json;
 
@@ -192,8 +192,10 @@ impl fmt::Display for Group {
 pub enum Weight {
     /// 양자화 선형 가중치 (y = x Wᵀ)
     Quant(QMatMul),
-    /// Ternary Bonsai `Q2_0_G128` + Hadamard + 선택적 pre-rotation `BF16` 구제 사이드카
+    /// Ternary Bonsai `Q2_0_G128` + Hadamard + 선택적 pre-rotation `BF16` / `NVFP8` 구제 사이드카
     Bonsai(super::bonsai::BonsaiWeight),
+    /// Planar NVFP4 / NVFP8 선형 가중치 (`candle_core::quantized::NvfpWeight`)
+    Nvfp(NvfpWeight),
     /// 일반 텐서 (정규화·컨볼루션·양자화하지 않은 선형 가중치 …)
     Dense(Tensor),
 }
@@ -245,7 +247,9 @@ impl Loaded {
     pub fn dense(&self, name: &str) -> Result<&Tensor> {
         match self.get(name)? {
             Weight::Dense(t) => Ok(t),
-            Weight::Quant(_) | Weight::Bonsai(_) => bail!("{name} 은 양자화 가중치라 일반 텐서로 쓸 수 없습니다"),
+            Weight::Quant(_) | Weight::Bonsai(_) | Weight::Nvfp(_) => {
+                bail!("{name} 은 양자화 가중치라 일반 텐서로 쓸 수 없습니다")
+            }
         }
     }
 
@@ -263,6 +267,7 @@ impl Loaded {
             Weight::Quant(m) if x.device().is_cuda() || x.device().is_metal() => Ok(m.forward_exact(x)?),
             Weight::Quant(m) => Ok(m.forward(x)?),
             Weight::Bonsai(bw) => bw.forward(x),
+            Weight::Nvfp(nw) => Ok(nw.forward(x)?),
             Weight::Dense(w) if w.rank() == 2 => dense_linear(x, w),
             Weight::Dense(w) => bail!("{name}: 선형 가중치가 아닙니다 (모양 {:?})", w.dims()),
         }
@@ -468,7 +473,7 @@ pub mod calib_inputs {
             if let Some(r) = dst_row {
                 let dst = &mut entry.2[r * cols..(r + 1) * cols];
                 for (d, &v) in dst.iter_mut().zip(&row) {
-                    *d = zoro_cpu_kernels::bonsai::f32_to_f16_bits(v.clamp(-65504.0, 65504.0));
+                    *d = candle_core::quantized::bonsai::f32_to_f16_bits(v.clamp(-65504.0, 65504.0));
                 }
             }
         }
@@ -1361,18 +1366,19 @@ pub fn estimate_group_bytes(file: &WeightFile, group: Group, device: &Device) ->
     sum_group(file, group, |meta| device_bytes_of(&meta, device))
 }
 
-/// [`estimate_group_bytes`] 에 올릴 때의 다시 양자화([`ModelSpec::with_requant`]) 및 Bonsai 사이드카를 반영한 값
+/// [`estimate_group_bytes`] 에 올릴 때의 다시 양자화([`ModelSpec::with_requant`]) 및 Bonsai/NVFP 사이드카를 반영한 값
 pub fn spec_group_bytes(spec: &ModelSpec, group: Group, device: &Device) -> Result<u64> {
     let file = spec.file_of(group);
     let names = group.tensor_names(file);
     let sidecar_bonsai = spec.sidecar.as_ref().map(|s| s.bonsai_bases_in(group)).unwrap_or_default();
+    let sidecar_nvfp = spec.sidecar.as_ref().map(|s| s.nvfp_bases_in(group)).unwrap_or_default();
     let sidecar_hw = spec.sidecar.as_ref().map(|s| s.highway_names_in(group)).unwrap_or_default();
-    if names.is_empty() && sidecar_bonsai.is_empty() && sidecar_hw.is_empty() {
+    if names.is_empty() && sidecar_bonsai.is_empty() && sidecar_nvfp.is_empty() && sidecar_hw.is_empty() {
         bail!("{group} 에 해당하는 텐서가 파일에 없습니다");
     }
     let mut total = 0u64;
     for n in &names {
-        if spec.sidecar.as_ref().is_some_and(|s| s.has_bonsai(n)) {
+        if spec.sidecar.as_ref().is_some_and(|s| s.has_bonsai(n) || s.has_nvfp(n)) {
             continue;
         }
         total += device_bytes_of(&spec.effective(file.info(n)?), device);
@@ -1383,18 +1389,19 @@ pub fn spec_group_bytes(spec: &ModelSpec, group: Group, device: &Device) -> Resu
     Ok(total)
 }
 
-/// [`estimate_device_heap_bytes`] 에 다시 양자화 및 Bonsai 사이드카를 반영한 값
+/// [`estimate_device_heap_bytes`] 에 다시 양자화 및 Bonsai/NVFP 사이드카를 반영한 값
 fn spec_heap_bytes(spec: &ModelSpec, group: Group, device: &Device) -> Result<u64> {
     let file = spec.file_of(group);
     let names = group.tensor_names(file);
     let sidecar_bonsai = spec.sidecar.as_ref().map(|s| s.bonsai_bases_in(group)).unwrap_or_default();
+    let sidecar_nvfp = spec.sidecar.as_ref().map(|s| s.nvfp_bases_in(group)).unwrap_or_default();
     let sidecar_hw = spec.sidecar.as_ref().map(|s| s.highway_names_in(group)).unwrap_or_default();
-    if names.is_empty() && sidecar_bonsai.is_empty() && sidecar_hw.is_empty() {
+    if names.is_empty() && sidecar_bonsai.is_empty() && sidecar_nvfp.is_empty() && sidecar_hw.is_empty() {
         bail!("{group} 에 해당하는 텐서가 파일에 없습니다");
     }
     let mut total = 0u64;
     for n in &names {
-        if spec.sidecar.as_ref().is_some_and(|s| s.has_bonsai(n)) {
+        if spec.sidecar.as_ref().is_some_and(|s| s.has_bonsai(n) || s.has_nvfp(n)) {
             continue;
         }
         total += heap_bytes_of(&spec.effective(file.info(n)?), device);
@@ -1421,15 +1428,18 @@ fn load_group(spec: &ModelSpec, group: Group, device: &Device) -> Result<Loaded>
     let file = spec.file_of(group);
     let names = group.tensor_names(file);
     let sidecar_bonsai = spec.sidecar.as_ref().map(|s| s.bonsai_bases_in(group)).unwrap_or_default();
+    let sidecar_nvfp = spec.sidecar.as_ref().map(|s| s.nvfp_bases_in(group)).unwrap_or_default();
     let sidecar_hw = spec.sidecar.as_ref().map(|s| s.highway_names_in(group)).unwrap_or_default();
-    if names.is_empty() && sidecar_bonsai.is_empty() && sidecar_hw.is_empty() {
+    if names.is_empty() && sidecar_bonsai.is_empty() && sidecar_nvfp.is_empty() && sidecar_hw.is_empty() {
         bail!("{group} 에 해당하는 텐서가 파일에 없습니다");
     }
     file.warm(names.clone());
-    let mut weights = HashMap::with_capacity(names.len() + sidecar_bonsai.len() + sidecar_hw.len());
+    let mut weights = HashMap::with_capacity(
+        names.len() + sidecar_bonsai.len() + sidecar_nvfp.len() + sidecar_hw.len(),
+    );
     let (mut device_bytes, mut file_bytes) = (0u64, 0u64);
     for name in names {
-        if spec.sidecar.as_ref().is_some_and(|s| s.has_bonsai(&name)) {
+        if spec.sidecar.as_ref().is_some_and(|s| s.has_bonsai(&name) || s.has_nvfp(&name)) {
             continue;
         }
         let stored = file.info(&name)?;
@@ -1471,9 +1481,16 @@ fn load_group(spec: &ModelSpec, group: Group, device: &Device) -> Result<Loaded>
             let bw = sc.load_bonsai(&base, device)?;
             weights.insert(base, Weight::Bonsai(bw));
         }
+        for base in sidecar_nvfp {
+            let nw = sc.load_nvfp(&base, device)?;
+            weights.insert(base, Weight::Nvfp(nw));
+        }
         for hname in sidecar_hw {
-            let ht = sc.load_highway(&hname, device)?;
-            weights.insert(hname, Weight::Dense(ht));
+            let w = match sc.load_highway_weight(&hname, device)? {
+                super::bonsai::HighwayWeight::Dense(ht) => Weight::Dense(ht),
+                super::bonsai::HighwayWeight::Nvfp(nw) => Weight::Nvfp(nw),
+            };
+            weights.insert(hname, w);
         }
     }
     Ok(Loaded { group, device_bytes, file_bytes, weights })
@@ -2067,6 +2084,111 @@ mod tests {
         file.set_row_view(HEAD_VIEW, "token_embd.weight", vec![0, 2, 4])?;
         assert_eq!(Group::Output.tensor_names(&file), vec!["output_norm.weight".to_string()]);
         assert_eq!(Group::Head.tensor_names(&file), vec![HEAD_VIEW.to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn nv_sidecar_group_and_heap_bytes_and_budget_are_accounted() -> Result<()> {
+        use super::super::bonsai::{write_safetensors_raw, BonsaiSidecar, RawStEntry};
+        use candle_core::quantized::{encode_nvfp4_rows, encode_nvfp8_rows, NvfpPlanarLayout};
+
+        let dir = TempDir::new("res-nv-sidecar");
+        let gpath = dir.0.join("nv-empty-linears.gguf");
+        // 본체 GGUF 에는 blk.0 정규화만 두고 모든 선형 가중치는 NV 사이드카에 둡니다.
+        write_gguf(
+            &gpath,
+            &[("general.architecture", Value::String("zoro".into()))],
+            &[
+                ("blk.0.attn_norm.weight".into(), rand(&[256], 1), GgmlDType::F32),
+                ("output_norm.weight".into(), rand(&[256], 2), GgmlDType::F32),
+            ],
+        )?;
+
+        let w_gate = det_normal(64 * 256, 11);
+        let w_down = det_normal(32 * 256, 12);
+        let p8 = encode_nvfp8_rows(&w_gate, 256, None)?;
+        let p4 = encode_nvfp4_rows(&w_down, 256, None)?;
+        let to_le = |xs: &[f32]| -> Vec<u8> {
+            xs.iter().flat_map(|f| f.to_le_bytes()).collect()
+        };
+        let p8_s2 = to_le(&p8.rscale);
+        let p4_s2 = to_le(&p4.rscale);
+        let spath = dir.0.join("nv-sidecar.safetensors");
+        write_safetensors_raw(
+            &spath,
+            &[
+                RawStEntry {
+                    name: "blk.0.ffn_gate.weight.weight_packed",
+                    dtype: "F8_E4M3",
+                    shape: vec![64, 256],
+                    bytes: &p8.qdata,
+                },
+                RawStEntry {
+                    name: "blk.0.ffn_gate.weight.weight_scale_2",
+                    dtype: "F32",
+                    shape: vec![64],
+                    bytes: &p8_s2,
+                },
+                RawStEntry {
+                    name: "blk.0.ffn_down.weight.weight_packed",
+                    dtype: "U8",
+                    shape: vec![32, 128],
+                    bytes: &p4.qdata,
+                },
+                RawStEntry {
+                    name: "blk.0.ffn_down.weight.weight_scale",
+                    dtype: "F8_E4M3",
+                    shape: vec![32, 16],
+                    bytes: p4.bscale.as_deref().unwrap(),
+                },
+                RawStEntry {
+                    name: "blk.0.ffn_down.weight.weight_scale_2",
+                    dtype: "F32",
+                    shape: vec![32],
+                    bytes: &p4_s2,
+                },
+            ],
+        )?;
+
+        let file = Arc::new(WeightFile::open(&gpath)?);
+        let sc = Arc::new(BonsaiSidecar::open(&spath)?);
+        let spec = ModelSpec::new(ModelId::Zoro, file).with_sidecar(sc);
+
+        let norm_bytes = (256 * 4) as u64;
+        let expected_nv8 = NvfpPlanarLayout::nvfp8(64, 256)?.total_bytes as u64;
+        let expected_nv4 = NvfpPlanarLayout::nvfp4(32, 256)?.total_bytes as u64;
+        let expected_total = norm_bytes + expected_nv8 + expected_nv4;
+
+        assert_eq!(
+            spec_group_bytes(&spec, Group::blocks(0..1), &Device::Cpu)?,
+            expected_total,
+            "GGUF 선형층이 비어 있어도 NV 사이드카 바이트가 정확히 합산되어야 합니다"
+        );
+        // CPU 힙은 0 이지만 Budget 검사는 spec_group_bytes 로 작동합니다.
+        let mut small_res = Residency::new(Device::Cpu, Budget::bytes(norm_bytes + 512));
+        let err = small_res
+            .enter(&spec, &phase("b0", &[Group::blocks(0..1)]))
+            .err()
+            .expect("사이드카 포함 크기가 예산을 넘어야 합니다");
+        let over = err.downcast_ref::<OverBudget>().expect("OverBudget 형식");
+        assert_eq!(over.need, expected_total);
+
+        let mut res = Residency::new(Device::Cpu, Budget::bytes(expected_total));
+        let h = res.enter(&spec, &phase("b0", &[Group::blocks(0..1)]))?;
+        assert_eq!(h[0].device_bytes(), expected_total);
+        let x = rand(&[2, 256], 99);
+        assert_eq!(h[0].linear("blk.0.ffn_gate.weight", &x)?.dims(), &[2, 64]);
+        assert_eq!(h[0].linear("blk.0.ffn_down.weight", &x)?.dims(), &[2, 32]);
+        drop(h);
+
+        #[cfg(feature = "cuda")]
+        if let Ok(cuda_dev) = Device::new_cuda(0) {
+            assert_eq!(
+                spec_heap_bytes(&spec, Group::blocks(0..1), &cuda_dev)?,
+                expected_total,
+                "CUDA spec_heap_bytes 는 NV 사이드카 VRAM 크기를 포함해야 합니다"
+            );
+        }
         Ok(())
     }
 }
