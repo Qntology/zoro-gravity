@@ -677,4 +677,25 @@ mod tests {
         let u = select_from(&kinds, &BTreeSet::new(), TrimRule::Full, Langs::all(), Some(&universe)).unwrap();
         assert!(u.ids.iter().all(|&i| i < 50));
     }
+
+    #[test]
+    fn ko_en_trim_retains_colloquial_korean_endings() {
+        let tokens: Vec<Vec<u8>> = vec![b"<|im_end|>".to_vec(), b"a".to_vec(), vec![0xEA, 0xB1]];
+        let endings = [
+            "거든요", "잖아요", "네요", "해요", "드려요", "할게요", "겠어요", "인가요", "던데요", "더라고요", "죠", "잖아", "거야",
+        ];
+        let mut kinds: Vec<Kind> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, p)| kind_of(p, i == 0))
+            .collect();
+        for e in endings {
+            kinds.push(kind_of(e.as_bytes(), false));
+        }
+        let trimmed = select_from(&kinds, &BTreeSet::new(), TrimRule::Full, Langs::from_codes(&["ko", "en"]).unwrap(), None).unwrap();
+        let kept: std::collections::HashSet<u32> = trimmed.ids.into_iter().collect();
+        for idx in 0..kinds.len() as u32 {
+            assert!(kept.contains(&idx), "토큰 {idx} 가 ko,en 트림에서 빠졌습니다");
+        }
+    }
 }

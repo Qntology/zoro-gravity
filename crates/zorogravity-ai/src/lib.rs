@@ -11,7 +11,7 @@ pub use zoro_runtime;
 pub use zoro_cpu_kernels as cpu_kernels;
 
 pub use zoro_runtime::{
-    accel, attention, bonsai, env, fused_attention, gguf_model, head, kquant, kv_turbo, original, prepare, pyramid, residency,
+    accel, attention, bonsai, env, fused_attention, gguf_model, head, kquant, kv_turbo, lora, original, prepare, pyramid, residency,
     speculative, tokenizer, trace, trim, verify, vision_prune, weights,
 };
 

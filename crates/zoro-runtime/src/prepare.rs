@@ -109,6 +109,7 @@ struct StEntry {
 struct StBundle {
     shards: Vec<memmap2::Mmap>,
     entries: HashMap<String, StEntry>,
+    lora: Option<std::sync::Arc<super::lora::LoraOverlay>>,
 }
 
 impl StBundle {
@@ -150,7 +151,11 @@ impl StBundle {
             }
             shards.push(map);
         }
-        Ok(Self { shards, entries })
+        let mut lora = None;
+        if let Some(lora_path) = super::env::var("MERGE_LORA").filter(|s| !s.trim().is_empty()) {
+            lora = Some(std::sync::Arc::new(super::lora::LoraOverlay::open(Path::new(&lora_path))?));
+        }
+        Ok(Self { shards, entries, lora })
     }
 
     fn names(&self) -> Vec<String> {
@@ -651,7 +656,10 @@ fn stream_tensor_into(
             while r0 < rows {
                 let n = chunk_rows.min(rows - r0);
                 let slice = &raw[r0 * row_src_bytes..(r0 + n) * row_src_bytes];
-                let f = decode_to_f32(e.dtype, slice);
+                let mut f = decode_to_f32(e.dtype, slice);
+                if let Some(lora) = &st.lora {
+                    lora.apply_rows_f32(&pt.gguf_name, r0, n, cols, &mut f)?;
+                }
                 if audit_precision && f.iter().any(|v| !v.is_finite()) {
                     all_finite = false;
                 }
@@ -953,7 +961,22 @@ pub fn export_gguf_variant(
     linear_dtype: GgmlDType,
     progress: &mut dyn FnMut(u64, u64, &str),
 ) -> Result<(u64, Json)> {
-    let plan = plan_bundle_with(bf16_dir, model_name, linear_dtype, None)?;
+    export_gguf_variant_with_lora(bf16_dir, model_name, out_gguf, linear_dtype, None, progress)
+}
+
+/// 원본 BF16 safetensors 디렉토리(`bf16_dir`)와 선택적 LoRA 오버레이를 단일 패스 스트리밍으로 GGUF 에 병합 · 양자화합니다.
+pub fn export_gguf_variant_with_lora(
+    bf16_dir: &Path,
+    model_name: &str,
+    out_gguf: &Path,
+    linear_dtype: GgmlDType,
+    lora: Option<std::sync::Arc<super::lora::LoraOverlay>>,
+    progress: &mut dyn FnMut(u64, u64, &str),
+) -> Result<(u64, Json)> {
+    let mut plan = plan_bundle_with(bf16_dir, model_name, linear_dtype, None)?;
+    if let Some(l) = lora {
+        plan.st.lora = Some(l);
+    }
     let has_vision = !plan.vision_tensors.is_empty();
     let qlabel = format!("{linear_dtype:?}");
     let main_meta = main_metadata(plan.arch, &plan.config, bf16_dir, has_vision, &qlabel)?;
@@ -985,11 +1008,27 @@ pub fn export_gguf_pyramid(
     imatrix: Option<&super::pyramid::Imatrix>,
     progress: &mut dyn FnMut(u64, u64, &str),
 ) -> Result<(u64, Json)> {
+    export_gguf_pyramid_with_lora(bf16_dir, model_name, out_gguf, pyr, imatrix, None, progress)
+}
+
+/// 원본 BF16 + 선택적 LoRA 오버레이에서 피라미드 GGUF 를 단일 패스 스트리밍 생성합니다.
+pub fn export_gguf_pyramid_with_lora(
+    bf16_dir: &Path,
+    model_name: &str,
+    out_gguf: &Path,
+    pyr: &super::pyramid::Plan,
+    imatrix: Option<&super::pyramid::Imatrix>,
+    lora: Option<std::sync::Arc<super::lora::LoraOverlay>>,
+    progress: &mut dyn FnMut(u64, u64, &str),
+) -> Result<(u64, Json)> {
     use candle_core::quantized::gguf_file::Value as V;
     if pyr.head.is_some() {
         bail!("{}: zoro 계열 피라미드 내보내기는 파일 행 자르기(head plan)를 쓰지 않습니다", pyr.name);
     }
-    let plan = plan_bundle_with(bf16_dir, model_name, GgmlDType::Q8_0, Some(pyr.text))?;
+    let mut plan = plan_bundle_with(bf16_dir, model_name, GgmlDType::Q8_0, Some(pyr.text))?;
+    if let Some(l) = lora {
+        plan.st.lora = Some(l);
+    }
     let has_vision = !plan.vision_tensors.is_empty();
     let qlabel = format!("pyramid:{}", pyr.name);
     let mut main_meta = main_metadata(plan.arch, &plan.config, bf16_dir, has_vision, &qlabel)?;
@@ -1391,6 +1430,64 @@ mod tests {
         assert_eq!(f.info("blk.10.ffn_down.weight")?.dtype, GgmlDType::Q8_0);
         assert_eq!(f.info("blk.0.ssm_a")?.dtype, GgmlDType::F32);
         assert_eq!(f.read_dense("blk.10.ffn_gate.weight", &Device::Cpu, DType::F32)?.dims(), &[512, 256]);
+        Ok(())
+    }
+
+    #[test]
+    fn export_with_lora_merges_only_targeted_linear_weights() -> Result<()> {
+        let dir = TempDir::new("prep-zoro-lora");
+        let bf16 = dir.0.join(DIR);
+        fs::create_dir_all(&bf16)?;
+        let cfg = json!({
+            "architectures": ["Qwen3_5ForCausalLM"],
+            "model_type": "qwen3_5_text",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "vocab_size": 256,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-6,
+            "full_attention_interval": 4,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 64,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_value_head_dim": 64,
+            "rope_parameters": { "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25, "rope_theta": 10000000.0 }
+        });
+        fs::write(bf16.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+        let mut st: HashMap<String, Tensor> = HashMap::new();
+        st.insert("model.embed_tokens.weight".into(), Tensor::zeros((256, 256), DType::BF16, &Device::Cpu)?);
+        st.insert("model.norm.weight".into(), Tensor::ones(256, DType::BF16, &Device::Cpu)?);
+        st.insert("model.layers.0.mlp.down_proj.weight".into(), Tensor::zeros((256, 512), DType::BF16, &Device::Cpu)?);
+        st.insert("model.layers.0.linear_attn.in_proj_qkv.weight".into(), Tensor::ones((512, 256), DType::BF16, &Device::Cpu)?);
+        candle_core::safetensors::save(&st, bf16.join("model.safetensors"))?;
+
+        let lora_path = dir.0.join("lora.safetensors");
+        crate::lora::testing::write_lora_st(
+            &lora_path,
+            &[
+                ("blk.0.ffn_down.weight.lora_a", vec![2, 512], vec![0.25; 1024], "F32"),
+                ("blk.0.ffn_down.weight.lora_b", vec![256, 2], vec![0.5; 512], "F32"),
+            ],
+        );
+        let lora = std::sync::Arc::new(crate::lora::LoraOverlay::open(&lora_path)?);
+        let out_q8 = dir.0.join("merged-q8.gguf");
+        export_gguf_variant_with_lora(&bf16, "zoro", &out_q8, GgmlDType::Q8_0, Some(lora), &mut |_, _, _| {})?;
+
+        let f = WeightFile::open(&out_q8)?;
+        let down = f.read_dense("blk.0.ffn_down.weight", &Device::Cpu, DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        // Each element: 0 + sum_{k=0..2} 0.5 * 0.25 = 0.25
+        for &v in down.iter().take(64) {
+            assert!((v - 0.25).abs() < 0.01, "expected ~0.25, got {v}");
+        }
+        let qkv = f.read_dense("blk.0.attn_qkv.weight", &Device::Cpu, DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        for &v in qkv.iter().take(64) {
+            assert!((v - 1.0).abs() < 0.02, "untouched weight changed: {v}");
+        }
         Ok(())
     }
 }

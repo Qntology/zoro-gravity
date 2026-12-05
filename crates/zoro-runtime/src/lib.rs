@@ -12,6 +12,7 @@ pub mod gguf_model;
 pub mod head;
 pub mod kquant;
 pub mod kv_turbo;
+pub mod lora;
 pub mod original;
 pub mod prepare;
 pub mod pyramid;
