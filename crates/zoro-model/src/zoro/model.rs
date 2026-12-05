@@ -449,6 +449,26 @@ pub struct GeneratedIds {
     pub accepted: usize,
 }
 
+/// 한국어 합성 증류 오프라인 추적 결과 (`ZoroModel::forward_trace_ko`)
+pub struct KoTraceOutput {
+    /// `capture_layer` 직후 은닉 상태 `[T, hidden]` (CPU `F16`)
+    pub x_in: Tensor,
+    /// `output_norm` 적용 후 최종 은닉 상태 `[T, hidden]` (CPU `F32`)
+    pub final_hidden: Tensor,
+    /// 실제 적용된 `output_norm.weight` (`1 + w`, `[hidden]`, CPU `F32`)
+    pub output_norm_eff: Tensor,
+    /// 정답 구간 `[ans_start..T)` 상위 `topk` 토큰 ID `[T_ans, topk]` (CPU `U32`)
+    pub top_ids: Tensor,
+    /// 정답 구간 상위 `topk` 로짓 값 `[T_ans, topk]` (CPU `F32`)
+    pub top_vals: Tensor,
+    /// 정답 구간 전체 어휘 `logsumexp` `[T_ans]` (CPU `F32`)
+    pub lse: Tensor,
+    /// 인과 마스크 프로브 `[B * (1 + mask_k), hidden]` (`capture_layer` 직후, CPU `F16`)
+    pub mask_x_in: Option<Tensor>,
+    /// 실제 추출된 경계 위치 `t_b` 목록 `[B]`
+    pub mask_positions: Vec<usize>,
+}
+
 /// 끝이 같은 토큰 묶음의 반복인가. 묶음을 세 번 이상, 합쳐서 `MIN_SPAN` 토큰 이상 되풀이하면 그만 씁니다.
 /// 숫자는 한 자가 한 토큰이라 `500,000` 의 `000` 처럼 짧은 반복은 정상입니다.
 fn is_looping(tokens: &[u32]) -> bool {
@@ -534,6 +554,17 @@ impl ZoroModel {
     /// Ternary Bonsai 사이드카 파일을 붙이고 단계 계획을 재계산합니다.
     pub fn with_sidecar(mut self, sidecar: Arc<BonsaiSidecar>) -> Result<Self> {
         self.spec = self.spec.with_sidecar(sidecar);
+        let (device, budget) = {
+            let r = self.residency.lock().unwrap_or_else(|p| p.into_inner());
+            (r.device().clone(), r.budget())
+        };
+        self.plan = plan_phases(&self.cfg, &self.spec, &device, budget, self.stream_mode)?;
+        Ok(self)
+    }
+
+    /// 런타임 LoRA 어댑터를 붙이고 단계 계획을 재계산합니다.
+    pub fn with_lora(mut self, lora: Arc<zoro_runtime::lora::LoraOverlay>) -> Result<Self> {
+        self.spec = self.spec.with_lora(lora);
         let (device, budget) = {
             let r = self.residency.lock().unwrap_or_else(|p| p.into_inner());
             (r.device().clone(), r.budget())
@@ -1179,6 +1210,234 @@ impl ZoroModel {
         Ok((captured, final_norm.ok_or_else(|| anyhow!("단계 계획에 출력 정규화가 없습니다"))?))
     }
 
+    /// 한국어 합성 증류 오프라인 추적:
+    /// - `capture_layer` (보통 `26`) 출력 `[T, hidden]` 과 `output_norm` 후 `[T, hidden]` 을 추출하고,
+    /// - 선택적 인과 마스크 경계 `t_b` 에서 `[ids[t_b], mask_id × mask_k]` 의 `capture_layer` 출력을 상태 변형 없이 수집하며,
+    /// - 정답 구간 `[ans_start..T)` 에 대해 잘리지 않은 전체 `token_embd.weight` 로부터 정확한 Top-K 로짓과 전체 어휘 LSE 를 계산합니다.
+    pub fn forward_trace_ko(
+        &self,
+        ids: &[u32],
+        capture_layer: usize,
+        ans_start: usize,
+        topk: usize,
+        mask_boundaries: &[usize],
+        mask_k: usize,
+    ) -> Result<KoTraceOutput> {
+        self.check_ids(ids)?;
+        let t = ids.len();
+        if t > MAX_TOKENS {
+            bail!("토큰 {t}개는 상한 {MAX_TOKENS}개를 넘습니다");
+        }
+        if capture_layer >= self.cfg.n_layers {
+            bail!("capture_layer={capture_layer} >= n_layers={}", self.cfg.n_layers);
+        }
+        if ans_start >= t {
+            bail!("ans_start={ans_start} >= seq_len={t}");
+        }
+        if topk == 0 || topk > self.cfg.vocab {
+            bail!("topk={topk} 이 어휘 크기 {} 범위를 벗어납니다", self.cfg.vocab);
+        }
+
+        let mut valid_boundaries: Vec<usize> = if mask_k > 0 {
+            mask_boundaries
+                .iter()
+                .copied()
+                .filter(|&tb| tb >= ans_start.max(1) && tb + mask_k < t)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        valid_boundaries.sort_unstable();
+        valid_boundaries.dedup();
+
+        let (x_in, final_hidden, output_norm_eff, mask_x_in) = {
+            let mut res = self.residency.lock().unwrap_or_else(|p| p.into_inner());
+            let device = res.device().clone();
+            let gdn = gdn_config(&self.cfg);
+            let gdn_native = gdn_on_device(&device, &gdn);
+
+            if valid_boundaries.is_empty() {
+                let mut x = self.spec.file.gather_rows("token_embd.weight", ids, &device)?;
+                let ctx = Ctx {
+                    rope: Rope::new(t, self.cfg.rope_dim, self.cfg.rope_theta, &device)?,
+                    masks: Masks::Whole(Causal::new(t, ATTN_QUERY_CHUNK, &device)?),
+                    gdn_native,
+                    gdn,
+                };
+                let mut captured_x_in = None;
+                let mut captured_final = None;
+                let mut captured_norm = None;
+                for phase in &self.plan {
+                    let loaded = res.enter(&self.spec, phase)?;
+                    for l in &loaded {
+                        match l.group() {
+                            Group::Blocks { start, end } => {
+                                for i in start as usize..end as usize {
+                                    x = self.layer(&ctx, l, i, x, None)?.0;
+                                    if i == capture_layer {
+                                        captured_x_in = Some(x.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
+                                    }
+                                }
+                            }
+                            Group::Output => {
+                                let nw = l.dense("output_norm.weight")?;
+                                captured_norm = Some(nw.to_dtype(DType::F32)?.to_device(&Device::Cpu)?);
+                                let normed = rms_norm(&x, nw, self.cfg.rms_eps)?;
+                                captured_final = Some(normed.to_dtype(DType::F32)?.to_device(&Device::Cpu)?);
+                            }
+                            other => bail!("zoro 단계에 예상하지 못한 묶음: {other}"),
+                        }
+                    }
+                }
+                (
+                    captured_x_in.ok_or_else(|| anyhow!("capture_layer={capture_layer} 캡처 실패"))?,
+                    captured_final.ok_or_else(|| anyhow!("output_norm 캡처 실패"))?,
+                    captured_norm.ok_or_else(|| anyhow!("output_norm 가중치 캡처 실패"))?,
+                    None,
+                )
+            } else {
+                let mask_id = self.diffusion.map(|d| d.mask_id).unwrap_or(248_077);
+                if (mask_id as usize) >= self.cfg.vocab {
+                    bail!("mask_id={mask_id} >= vocab={}", self.cfg.vocab);
+                }
+                let phase = Phase::new(
+                    "zoro:ko_trace_blocks",
+                    [Group::blocks(0..self.cfg.n_layers), Group::Output],
+                );
+                let loaded = res.enter(&self.spec, &phase)?;
+                let (blocks, output) = (&loaded[0], &loaded[1]);
+
+                let mut prefix_states: Vec<LayerState> = (0..=capture_layer)
+                    .map(|i| match self.cfg.kind(i) {
+                        LayerKind::LinearAttention => LayerState::Linear(None),
+                        LayerKind::FullAttention => LayerState::Full(LayerCache::with_capacity(None, t)),
+                    })
+                    .collect();
+
+                let run_prefix = |states: &[LayerState], pos_start: usize, seg_ids: &[u32]| -> Result<(Tensor, Vec<PendingLayer>)> {
+                    let mut seg_x = self.spec.file.gather_rows("token_embd.weight", seg_ids, &device)?;
+                    let seg_ctx = Ctx {
+                        rope: Rope::span(pos_start, seg_ids.len(), self.cfg.rope_dim, self.cfg.rope_theta, &device)?,
+                        masks: Masks::Stepping(StepMask::new(AttnMode::Causal, seg_ids.len(), self.cfg.n_heads / self.cfg.n_kv_heads, &device)?),
+                        gdn_native,
+                        gdn: gdn.clone(),
+                    };
+                    let mut pendings = Vec::with_capacity(capture_layer + 1);
+                    for (i, st) in states.iter().enumerate() {
+                        let (nx, p) = self.layer(&seg_ctx, blocks, i, seg_x, Some(LayerRead { state: st, partial: false }))?;
+                        seg_x = nx;
+                        pendings.push(p.ok_or_else(|| anyhow!("층 {i} 의 상태가 없습니다"))?);
+                    }
+                    Ok((seg_x, pendings))
+                };
+
+                let mut cursor = 0usize;
+                let mut clean_chunks: Vec<Tensor> = Vec::new();
+                let mut mask_chunks: Vec<Tensor> = Vec::with_capacity(valid_boundaries.len());
+
+                for &tb in &valid_boundaries {
+                    if tb > cursor {
+                        let seg = &ids[cursor..tb];
+                        let (seg_x, pendings) = run_prefix(&prefix_states, cursor, seg)?;
+                        for (i, (st, p)) in prefix_states.iter_mut().zip(pendings).enumerate() {
+                            match (st, p) {
+                                (LayerState::Full(cache), PendingLayer::Full { kt, v }) => cache.push(&kt, &v)?,
+                                (LayerState::Linear(s), PendingLayer::Linear { next, .. }) => *s = Some(next),
+                                _ => bail!("층 {i} 상태 종류 불일치"),
+                            }
+                        }
+                        clean_chunks.push(seg_x);
+                        cursor = tb;
+                    }
+                    let mut probe_ids = Vec::with_capacity(1 + mask_k);
+                    probe_ids.push(ids[tb]);
+                    probe_ids.resize(1 + mask_k, mask_id);
+                    let (mask_x, _) = run_prefix(&prefix_states, tb, &probe_ids)?;
+                    mask_chunks.push(mask_x.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
+                }
+                if cursor < t {
+                    let seg = &ids[cursor..];
+                    let (seg_x, _) = run_prefix(&prefix_states, cursor, seg)?;
+                    clean_chunks.push(seg_x);
+                }
+
+                let mut x = if clean_chunks.len() == 1 {
+                    clean_chunks.into_iter().next().unwrap()
+                } else {
+                    let refs: Vec<&Tensor> = clean_chunks.iter().collect();
+                    Tensor::cat(&refs, 0)?
+                };
+                let x_in_cpu = x.to_dtype(DType::F16)?.to_device(&Device::Cpu)?;
+                let whole_ctx = Ctx {
+                    rope: Rope::new(t, self.cfg.rope_dim, self.cfg.rope_theta, &device)?,
+                    masks: Masks::Whole(Causal::new(t, ATTN_QUERY_CHUNK, &device)?),
+                    gdn_native,
+                    gdn,
+                };
+                for i in (capture_layer + 1)..self.cfg.n_layers {
+                    x = self.layer(&whole_ctx, blocks, i, x, None)?.0;
+                }
+                let nw = output.dense("output_norm.weight")?;
+                let norm_cpu = nw.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+                let final_cpu = rms_norm(&x, nw, self.cfg.rms_eps)?.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+                let mask_refs: Vec<&Tensor> = mask_chunks.iter().collect();
+                let mask_cat = if mask_refs.len() == 1 {
+                    mask_chunks.into_iter().next().unwrap()
+                } else {
+                    Tensor::cat(&mask_refs, 0)?
+                };
+                (x_in_cpu, final_cpu, norm_cpu, Some(mask_cat))
+            }
+        };
+
+        let (top_ids, top_vals, lse) = {
+            let mut res = self.residency.lock().unwrap_or_else(|p| p.into_inner());
+            let device = res.device().clone();
+            let emb = res.enter(&self.spec, &Phase::new("zoro:ko_trace_emb", [Group::Embedding]))?;
+            let emb_w = &emb[0];
+            let ans_rows = t - ans_start;
+            let mut all_ids = Vec::with_capacity(ans_rows * topk);
+            let mut all_vals = Vec::with_capacity(ans_rows * topk);
+            let mut all_lse = Vec::with_capacity(ans_rows);
+            let chunk = 32usize;
+            for start in (0..ans_rows).step_by(chunk) {
+                let n = chunk.min(ans_rows - start);
+                let h_slice = final_hidden
+                    .narrow(0, ans_start + start, n)?
+                    .to_device(&device)?;
+                let logits = emb_w
+                    .linear("token_embd.weight", &h_slice)?
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?
+                    .to_vec2::<f32>()?;
+                let row_stats = summarize_topk_lse(&logits, topk);
+                for (r_lse, pairs) in row_stats {
+                    all_lse.push(r_lse);
+                    for (tid, tval) in pairs {
+                        all_ids.push(tid);
+                        all_vals.push(tval);
+                    }
+                }
+            }
+            (
+                Tensor::from_vec(all_ids, (ans_rows, topk), &Device::Cpu)?,
+                Tensor::from_vec(all_vals, (ans_rows, topk), &Device::Cpu)?,
+                Tensor::from_vec(all_lse, ans_rows, &Device::Cpu)?,
+            )
+        };
+
+        Ok(KoTraceOutput {
+            x_in,
+            final_hidden,
+            output_norm_eff,
+            top_ids,
+            top_vals,
+            lse,
+            mask_x_in,
+            mask_positions: valid_boundaries,
+        })
+    }
+
     fn layer(&self, ctx: &Ctx, w: &Loaded, i: usize, x: Tensor, read: Option<LayerRead<'_>>) -> Result<(Tensor, Option<PendingLayer>)> {
         let (x, down, pending) = self.layer_step(ctx, w, i, x, None, read)?;
         Ok(((x + down)?, pending))
@@ -1346,6 +1605,25 @@ pub fn rows_to_host(hidden: &Tensor, rows: &[usize]) -> Result<Vec<Vec<f32>>> {
         return Err(anyhow!("백본 출력에 NaN 또는 무한대가 있습니다. 이 결과로 판단하지 않습니다"));
     }
     Ok(out)
+}
+
+fn summarize_topk_lse(rows: &[Vec<f32>], topk: usize) -> Vec<(f32, Vec<(u32, f32)>)> {
+    use rayon::prelude::*;
+    rows.par_iter()
+        .map(|row| {
+            let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum_exp: f64 = row.iter().map(|&v| ((v - max_v) as f64).exp()).sum();
+            let lse = max_v + (sum_exp.ln() as f32);
+            let mut indexed: Vec<(u32, f32)> = row.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+            let k = topk.min(indexed.len());
+            if k < indexed.len() {
+                indexed.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                indexed.truncate(k);
+            }
+            indexed.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            (lse, indexed)
+        })
+        .collect()
 }
 
 /// 합성 모델을 GPU 에서 돌려 스칼라 기준 구현 · CPU 결과와 맞춰 봅니다 (장치 검증 공용 실행기).
@@ -2168,6 +2446,43 @@ mod tests {
         assert!(traced.contains_key(&1) && traced.contains_key(&2));
         let trace_vec = trace_final.flatten_all()?.to_vec1::<f32>()?;
         assert!(rel(&trace_vec, &prefill_h) < 1e-4, "trace final mismatch");
+        Ok(())
+    }
+
+    #[test]
+    fn forward_trace_ko_matches_hidden_masks_and_exact_logits() -> Result<()> {
+        let dir = TempDir::new("zm-ko-trace");
+        let res = cpu_residency();
+        let m = drafting_model(&dir, res.clone());
+        let whole_h = run(&m, &IDS);
+
+        let tr_clean = m.forward_trace_ko(&IDS, 1, 5, 8, &[], 0)?;
+        assert_eq!(tr_clean.x_in.dims(), &[IDS.len(), 64]);
+        assert_eq!(tr_clean.top_ids.dims(), &[IDS.len() - 5, 8]);
+        assert_eq!(tr_clean.lse.dims(), &[IDS.len() - 5]);
+        assert!(tr_clean.mask_x_in.is_none());
+        let tr_vec = tr_clean.final_hidden.flatten_all()?.to_vec1::<f32>()?;
+        assert!(rel(&tr_vec, &whole_h) < 1e-4, "clean trace final_hidden mismatch");
+
+        let tr_mask = m.forward_trace_ko(&IDS, 1, 5, 8, &[6], 3)?;
+        assert_eq!(tr_mask.mask_positions, vec![6]);
+        let mx = tr_mask.mask_x_in.as_ref().expect("mask_x_in present");
+        assert_eq!(mx.dims(), &[4, 64]);
+        let tr_mask_vec = tr_mask.final_hidden.flatten_all()?.to_vec1::<f32>()?;
+        assert!(rel(&tr_mask_vec, &whole_h) < 1e-4, "masked trace final_hidden mismatch");
+
+        // Compare traced logits against brute-force matmul at answer position 5 (index 0 in ans)
+        let table = m.spec().file.read_dense("token_embd.weight", &Device::Cpu, DType::F32)?;
+        let h5 = tr_mask.final_hidden.narrow(0, 5, 1)?;
+        let logits5 = h5.matmul(&table.t()?)?.flatten_all()?.to_vec1::<f32>()?;
+        let max_v = logits5.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let want_lse = max_v + logits5.iter().map(|&v| ((v - max_v) as f64).exp()).sum::<f64>().ln() as f32;
+        let got_lse = tr_mask.lse.to_vec1::<f32>()?[0];
+        assert!((got_lse - want_lse).abs() < 1e-3, "lse {got_lse} vs {want_lse}");
+        let got_top0_id = tr_mask.top_ids.to_vec2::<u32>()?[0][0];
+        let got_top0_val = tr_mask.top_vals.to_vec2::<f32>()?[0][0];
+        assert!((got_top0_val - max_v).abs() < 1e-3);
+        assert!((logits5[got_top0_id as usize] - max_v).abs() < 1e-3);
         Ok(())
     }
 }

@@ -169,12 +169,36 @@ fn zoro_candidates(name: &str) -> Vec<String> {
     ]
 }
 
+fn zoro_src_to_gguf(src: &str) -> Option<String> {
+    let rest = src
+        .strip_prefix("model.language_model.layers.")
+        .or_else(|| src.strip_prefix("model.layers."))?;
+    let (idx_s, tail) = rest.split_once('.')?;
+    let idx: usize = idx_s.parse().ok()?;
+    let part = match tail.strip_suffix(".weight")? {
+        "mlp.gate_proj" => "ffn_gate",
+        "mlp.up_proj" => "ffn_up",
+        "mlp.down_proj" => "ffn_down",
+        "self_attn.q_proj" => "attn_q",
+        "self_attn.k_proj" => "attn_k",
+        "self_attn.v_proj" => "attn_v",
+        "self_attn.o_proj" => "attn_output",
+        "linear_attn.in_proj_qkv" => "attn_qkv",
+        "linear_attn.in_proj_z" => "attn_gate",
+        "linear_attn.out_proj" => "ssm_out",
+        _ => return None,
+    };
+    Some(format!("blk.{idx}.{part}.weight"))
+}
+
 /// 원본 safetensors 묶음 (조각 여러 개면 함께)
 pub struct Original {
     dir: PathBuf,
     family: Family,
     shards: Vec<memmap2::Mmap>,
     entries: HashMap<String, Entry>,
+    lora: Option<std::sync::Arc<super::lora::LoraOverlay>>,
+    gguf_name_by_src: HashMap<String, String>,
 }
 
 impl Original {
@@ -207,14 +231,39 @@ impl Original {
             }
             shards.push(map);
         }
-        Ok(Self { dir: dir.to_path_buf(), family, shards, entries })
+        let mut gguf_name_by_src = HashMap::new();
+        if family == Family::Zoro {
+            for (src_name, _) in &entries {
+                if let Some(gguf) = zoro_src_to_gguf(src_name) {
+                    gguf_name_by_src.insert(src_name.clone(), gguf);
+                }
+            }
+        }
+        Ok(Self { dir: dir.to_path_buf(), family, shards, entries, lora: None, gguf_name_by_src })
     }
 
-    /// 모델 폴더의 `bf16/` 에 원본이 있으면 엽니다.
+    /// 모델 폴더의 `bf16/` 에 원본이 있으면 엽니다. `ZOROGRAVITY_MERGE_LORA` 가 설정되어 있으면 자동으로 결합합니다.
     pub fn find(model_dir: &Path, family: Family) -> Option<Result<Self>> {
         let dir = model_dir.join(DIR);
         let present = dir.join("model.safetensors").exists() || dir.join("model.safetensors.index.json").exists();
-        present.then(|| Self::open(&dir, family))
+        present.then(|| {
+            let mut orig = Self::open(&dir, family)?;
+            if let Some(lora_path) = super::env::var("MERGE_LORA").filter(|s| !s.trim().is_empty()) {
+                let lora = std::sync::Arc::new(super::lora::LoraOverlay::open(Path::new(&lora_path))?);
+                orig = orig.with_lora(lora);
+            }
+            Ok(orig)
+        })
+    }
+
+    /// 스트리밍 양자화 시 원본 F32 행에 LoRA 어댑터(`W + scale * B @ A`)를 결합합니다.
+    pub fn with_lora(mut self, lora: std::sync::Arc<super::lora::LoraOverlay>) -> Self {
+        self.lora = Some(lora);
+        self
+    }
+
+    pub fn lora(&self) -> Option<&std::sync::Arc<super::lora::LoraOverlay>> {
+        self.lora.as_ref()
     }
 
     pub fn dir(&self) -> &Path {
@@ -276,12 +325,17 @@ impl Original {
     /// `[행, 열]` 보기(첫 차원이 행, 나머지를 편 것이 열)의 행 `[start, start + count)` 를 F32 로
     pub fn rows(&self, gguf: &str, start: usize, count: usize) -> Result<Vec<f32>> {
         let (e, name) = self.entry(gguf)?;
-        let (rows, _, rb) = Self::row_bytes(e);
+        let (rows, cols, rb) = Self::row_bytes(e);
         if start + count > rows {
             bail!("{name}: 행 {start}..{} 이 행 수 {rows} 를 넘습니다", start + count);
         }
         let data = &self.shards[e.shard][e.begin..e.end];
-        Ok(Self::decode(e, &data[start * rb..(start + count) * rb]))
+        let mut out = Self::decode(e, &data[start * rb..(start + count) * rb]);
+        if let Some(lora) = &self.lora {
+            let key = self.gguf_name_by_src.get(&name).map(String::as_str).unwrap_or(gguf);
+            lora.apply_rows_f32(key, start, count, cols, &mut out)?;
+        }
+        Ok(out)
     }
 
     /// `ids` 번 행만 F32 로 (순서대로 이어 붙임)
@@ -296,6 +350,10 @@ impl Original {
                 bail!("{name}: 행 {r} 이 범위 밖입니다 (행 수 {rows})");
             }
             out.extend(Self::decode(e, &data[r * rb..(r + 1) * rb]));
+        }
+        if let Some(lora) = &self.lora {
+            let key = self.gguf_name_by_src.get(&name).map(String::as_str).unwrap_or(gguf);
+            lora.apply_gather_f32(key, ids, cols, &mut out)?;
         }
         Ok(out)
     }
@@ -501,6 +559,35 @@ mod tests {
         assert!(o_txt.has("blk.3.attn_q.weight"));
         assert_eq!(o_txt.shape("blk.3.attn_q.weight")?, vec![4, 4]);
         assert!(!o_txt.has("blk.3.unknown.weight"));
+        Ok(())
+    }
+
+    #[test]
+    fn original_with_lora_merges_rows_and_gather() -> Result<()> {
+        let dir = TempDir::new("orig-lora");
+        let base = vec![1.0f32; 16];
+        write_st(
+            &dir.0.join("model.safetensors"),
+            &[("model.language_model.layers.31.mlp.down_proj.weight", vec![4, 4], base)],
+        );
+        let lora_path = dir.0.join("lora.safetensors");
+        crate::lora::testing::write_lora_st(
+            &lora_path,
+            &[
+                ("blk.31.ffn_down.weight.lora_a", vec![2, 4], vec![0.5; 8], "F32"),
+                ("blk.31.ffn_down.weight.lora_b", vec![4, 2], vec![1.0, 2.0, 0.0, 1.0, 1.0, 0.0, -1.0, 0.5], "F32"),
+            ],
+        );
+        let lora = std::sync::Arc::new(crate::lora::LoraOverlay::open(&lora_path)?);
+        let o = Original::open(&dir.0, Family::Zoro)?.with_lora(lora);
+        let rows = o.rows("blk.31.ffn_down.weight", 0, 4)?;
+        // Row 0: 1 + 0.5*(1+2) = 2.5; Row 1: 1 + 0.5*(0+1) = 1.5; Row 2: 1.5; Row 3: 1 + 0.5*(-1+0.5) = 0.75
+        assert_eq!(&rows[0..4], &[2.5; 4]);
+        assert_eq!(&rows[4..8], &[1.5; 4]);
+        assert_eq!(&rows[12..16], &[0.75; 4]);
+        let g = o.gather("blk.31.ffn_down.weight", &[3, 0])?;
+        assert_eq!(&g[0..4], &[0.75; 4]);
+        assert_eq!(&g[4..8], &[2.5; 4]);
         Ok(())
     }
 }

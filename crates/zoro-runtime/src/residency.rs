@@ -206,6 +206,7 @@ pub struct Loaded {
     device_bytes: u64,
     file_bytes: u64,
     weights: HashMap<String, Weight>,
+    lora: HashMap<String, (Tensor, Tensor, f32)>,
 }
 
 impl Loaded {
@@ -264,23 +265,37 @@ impl Loaded {
         if hessian::on() {
             hessian::record(name, x)?;
         }
-        match self.get(name)? {
+        let y = match self.get(name)? {
             // CUDA · Metal 의 기본 곱은 활성값 정밀도를 낮추거나 호스트로 풀 수 있습니다.
             // candle@881b3c8 의 Metal 네이티브 Q8 `forward_exact` 와 CUDA 정확한 곱을 함께 씁니다.
-            Weight::Quant(m) if x.device().is_cuda() || x.device().is_metal() => Ok(m.forward_exact(x)?),
-            Weight::Quant(m) => Ok(m.forward(x)?),
-            Weight::Bonsai(bw) => bw.forward(x),
-            Weight::Nvfp(nw) => Ok(nw.forward(x)?),
-            Weight::Dense(w) if w.rank() == 2 => dense_linear(x, w),
+            Weight::Quant(m) if x.device().is_cuda() || x.device().is_metal() => m.forward_exact(x)?,
+            Weight::Quant(m) => m.forward(x)?,
+            Weight::Bonsai(bw) => bw.forward(x)?,
+            Weight::Nvfp(nw) => nw.forward(x)?,
+            Weight::Dense(w) if w.rank() == 2 => dense_linear(x, w)?,
             Weight::Dense(w) => bail!("{name}: 선형 가중치가 아닙니다 (모양 {:?})", w.dims()),
+        };
+        if let Some((a, b, scale)) = self.lora.get(name) {
+            let h = dense_linear(x, a)?;
+            let mut delta = dense_linear(&h, b)?;
+            if (*scale - 1.0).abs() > 1e-7 {
+                delta = (delta * (*scale as f64))?;
+            }
+            if delta.dtype() != y.dtype() {
+                delta = delta.to_dtype(y.dtype())?;
+            }
+            return Ok((y + delta)?);
         }
+        Ok(y)
     }
 
     /// 단일 라운딩 융합 W8A16 SwiGLU (`silu(x @ gateᵀ) * (x @ upᵀ)`).
     /// CUDA/ROCm 디코드(`M <= 8`)에서 `Q8_0`/`Q4_0`/`Q4K`/`Q5K`/`Q6K`, `NVFP4`/`NVFP8`, 또는
     /// `Bonsai` 가중치 쌍이면 `x` 를 1회만 읽고 커널 1회로 계산합니다. 그 외는 기존 경로로 폴백합니다.
     pub fn fused_gate_up_silu(&self, gate_name: &str, up_name: &str, x: &Tensor) -> Result<Tensor> {
-        if !imatrix::on()
+        if !self.lora.contains_key(gate_name)
+            && !self.lora.contains_key(up_name)
+            && !imatrix::on()
             && !calib_inputs::on()
             && !hessian::on()
             && (x.device().is_cuda() || x.device().is_rocm())
@@ -645,11 +660,24 @@ pub struct ModelSpec {
     pub imatrix: Option<Arc<super::pyramid::Imatrix>>,
     /// 양자화 재료인 원본 BF16 (`ai::original`). 없으면 원본 그대로 저장된(BF16 · F16 · F32) 텐서만 양자화할 수 있습니다.
     pub original: Option<Arc<super::original::Original>>,
+    /// 런타임 LoRA 어댑터 오버레이 (`*.lora_a`, `*.lora_b`)
+    pub lora: Option<Arc<super::lora::LoraOverlay>>,
 }
 
 impl ModelSpec {
     pub fn new(id: ModelId, file: Arc<WeightFile>) -> Self {
-        Self { id, file, mmproj: None, sidecar: None, prepare: None, requant: None, imatrix: None, original: None }
+        Self { id, file, mmproj: None, sidecar: None, prepare: None, requant: None, imatrix: None, original: None, lora: None }
+    }
+
+    /// 런타임 LoRA 어댑터를 붙입니다.
+    pub fn with_lora(mut self, lora: Arc<super::lora::LoraOverlay>) -> Self {
+        self.lora = Some(lora);
+        self
+    }
+
+    /// LoRA 어댑터 파일 경로 (상주 동일성 구분용)
+    pub fn lora_path(&self) -> Option<&std::path::Path> {
+        self.lora.as_ref().map(|l| l.path())
     }
 
     /// Ternary Bonsai · BF16 사이드카 파일을 붙입니다 (`active.json` 의 `pyramid.sidecar`).
@@ -898,6 +926,7 @@ struct Current {
     /// [`ModelSpec::variant`]
     variant: String,
     sidecar: Option<std::path::PathBuf>,
+    lora: Option<std::path::PathBuf>,
     groups: BTreeMap<Group, Arc<Loaded>>,
 }
 
@@ -940,6 +969,7 @@ struct Pinned {
     file: Arc<WeightFile>,
     variant: String,
     sidecar: Option<std::path::PathBuf>,
+    lora: Option<std::path::PathBuf>,
     loaded: Arc<Loaded>,
 }
 
@@ -948,6 +978,7 @@ impl Pinned {
         self.file.path() == spec.file.path()
             && self.variant == spec.variant()
             && self.sidecar.as_deref() == spec.sidecar_path()
+            && self.lora.as_deref() == spec.lora_path()
     }
 }
 
@@ -1145,6 +1176,7 @@ impl Residency {
                     && c.file.path() == spec.file.path()
                     && c.variant == spec.variant()
                     && c.sidecar.as_deref() == spec.sidecar_path()
+                    && c.lora.as_deref() == spec.lora_path()
         );
         if same {
             return Ok(());
@@ -1173,6 +1205,7 @@ impl Residency {
             file: Arc::clone(&spec.file),
             variant: spec.variant().to_string(),
             sidecar: spec.sidecar_path().map(std::path::Path::to_path_buf),
+            lora: spec.lora_path().map(std::path::Path::to_path_buf),
             groups,
         });
         self.make_room(spec, phase)
@@ -1194,6 +1227,7 @@ impl Residency {
                         file: Arc::clone(&cur.file),
                         variant: cur.variant.clone(),
                         sidecar: cur.sidecar.clone(),
+                        lora: cur.lora.clone(),
                         loaded,
                     },
                 );
@@ -1471,6 +1505,9 @@ pub fn spec_group_bytes(spec: &ModelSpec, group: Group, device: &Device) -> Resu
     if let Some(sc) = &spec.sidecar {
         total += sc.group_bytes(group, device)?.0;
     }
+    if let Some(lora) = &spec.lora {
+        total += lora.group_bytes(group, device);
+    }
     Ok(total)
 }
 
@@ -1493,6 +1530,9 @@ fn spec_heap_bytes(spec: &ModelSpec, group: Group, device: &Device) -> Result<u6
     }
     if let Some(sc) = &spec.sidecar {
         total += sc.group_bytes(group, device)?.1;
+    }
+    if let Some(lora) = &spec.lora {
+        total += lora.group_bytes(group, device);
     }
     Ok(total)
 }
@@ -1578,7 +1618,19 @@ fn load_group(spec: &ModelSpec, group: Group, device: &Device) -> Result<Loaded>
             weights.insert(hname, w);
         }
     }
-    Ok(Loaded { group, device_bytes, file_bytes, weights })
+    let mut lora = HashMap::new();
+    if let Some(ov) = &spec.lora {
+        device_bytes += ov.group_bytes(group, device);
+        for target in ov.targets_in(group) {
+            if !weights.contains_key(&target) {
+                bail!("{group} 묶음에 LoRA 대상 {target} 이 없습니다");
+            }
+            if let Some(pair) = ov.load_pair(&target, device)? {
+                lora.insert(target, pair);
+            }
+        }
+    }
+    Ok(Loaded { group, device_bytes, file_bytes, weights, lora })
 }
 
 /// `Residency` 적재/해제 GPU 메모리 회수 검증 (장치 검증 공용 실행기).
@@ -2274,6 +2326,61 @@ mod tests {
                 "CUDA spec_heap_bytes 는 NV 사이드카 VRAM 크기를 포함해야 합니다"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn lora_overlay_matches_premerged_linear_and_swiglu() -> Result<()> {
+        let dir = TempDir::new("res-lora-overlay");
+        let path = dir.0.join("zoro-base.gguf");
+        let w_gate = rand(&[64, 32], 101);
+        let w_up = rand(&[64, 32], 102);
+        write_gguf(
+            &path,
+            &[("general.architecture", Value::String("zoro".into()))],
+            &[
+                ("blk.31.ffn_gate.weight".into(), w_gate.clone(), GgmlDType::F32),
+                ("blk.31.ffn_up.weight".into(), w_up.clone(), GgmlDType::F32),
+            ],
+        )?;
+        let a_g = det_normal(2 * 32, 201);
+        let b_g = det_normal(64 * 2, 202);
+        let a_u = det_normal(2 * 32, 203);
+        let b_u = det_normal(64 * 2, 204);
+        let lora_path = dir.0.join("ko-lora.safetensors");
+        super::super::lora::testing::write_lora_st(
+            &lora_path,
+            &[
+                ("blk.31.ffn_gate.weight.lora_a", vec![2, 32], a_g.clone(), "F32"),
+                ("blk.31.ffn_gate.weight.lora_b", vec![64, 2], b_g.clone(), "F32"),
+                ("blk.31.ffn_gate.weight.lora_scale", vec![1], vec![2.0], "F32"),
+                ("blk.31.ffn_up.weight.lora_a", vec![2, 32], a_u.clone(), "F32"),
+                ("blk.31.ffn_up.weight.lora_b", vec![64, 2], b_u.clone(), "F32"),
+                ("blk.31.ffn_up.weight.lora_scale", vec![1], vec![2.0], "F32"),
+            ],
+        );
+        let file = Arc::new(WeightFile::open(&path)?);
+        let lora = Arc::new(super::super::lora::LoraOverlay::open(&lora_path)?);
+        let spec = ModelSpec::new(ModelId::Zoro, file).with_lora(lora);
+        let mut res = Residency::new(Device::Cpu, Budget::unlimited());
+        let h = res.enter(&spec, &phase("b31", &[Group::blocks(31..32)]))?;
+
+        let x = rand(&[3, 32], 301);
+        let out_swiglu = h[0].fused_gate_up_silu("blk.31.ffn_gate.weight", "blk.31.ffn_up.weight", &x)?;
+
+        let wg_eff = (w_gate
+            + (Tensor::from_vec(b_g, (64, 2), &Device::Cpu)?
+                .matmul(&Tensor::from_vec(a_g, (2, 32), &Device::Cpu)?)?
+                * 2.0)?)?;
+        let wu_eff = (w_up
+            + (Tensor::from_vec(b_u, (64, 2), &Device::Cpu)?
+                .matmul(&Tensor::from_vec(a_u, (2, 32), &Device::Cpu)?)?
+                * 2.0)?)?;
+        let ref_gate = x.matmul(&wg_eff.t()?)?;
+        let ref_up = x.matmul(&wu_eff.t()?)?;
+        let ref_out = (candle_nn::ops::silu(&ref_gate)? * ref_up)?;
+        let diff = (out_swiglu - ref_out)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff < 1e-4, "LoRA SwiGLU mismatch: {diff}");
         Ok(())
     }
 }

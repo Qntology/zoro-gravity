@@ -38,10 +38,14 @@ pub use config::{LayerKind, ZoroConfig};
 
 /// 글쓰기의 추측을 `마스크:탐색:폭` 으로 정하는 환경 변수. `0:0:0` 이면 한 토큰씩 읽습니다.
 pub const SPECULATION_ENV: &str = "ZOROGRAVITY_ZORO_SPECULATION";
+/// 런타임 LoRA 어댑터 파일 경로 환경 변수 (`*.lora_a`, `*.lora_b`)
+pub const LORA_ENV: &str = "ZOROGRAVITY_LORA";
+/// 자연스러운 한국어 구어체 응답용 기본 시스템 지시문 (`write_colloquial`)
+pub const COLLOQUIAL_KO_SYSTEM: &str = "한국어로 자연스럽고 친근한 구어체(~해요, ~거든요, ~잖아요, ~네요)로 분명하게 답하세요. 사실과 수치는 정확하게 지키고 번역투는 쓰지 마세요.";
 /// 끝 토큰 (`<|im_end|>`, `<|endoftext|>`)
 const STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
 /// 생각 구간을 비워 바로 답하게 하는 어시스턴트 머리말 (모델의 채팅 템플릿에서 `enable_thinking=false` 일 때의 형태)
-const ANSWER_START: &str = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+pub const ANSWER_START: &str = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
 /// `마스크:탐색:폭` 형식의 추측 설정을 읽습니다.
 pub fn parse_speculation(text: &str) -> Result<Speculation> {
@@ -153,6 +157,10 @@ impl ZoroBackbone {
         if let Some(mm) = mmproj.filter(|p| p.exists()) {
             // 매핑만 합니다. 비전 단계가 없으면 이 파일의 텐서는 읽지 않습니다.
             model = model.with_mmproj(Arc::new(WeightFile::open(mm)?));
+        }
+        if let Some(lora_path) = zoro_runtime::env::var("LORA").filter(|s| !s.trim().is_empty()) {
+            let lora = Arc::new(zoro_runtime::lora::LoraOverlay::open(Path::new(&lora_path))?);
+            model = model.with_lora(lora)?;
         }
         model.announce();
         let speculation = match zoro_runtime::env::var("ZORO_SPECULATION").ok_or(()) {
@@ -270,6 +278,12 @@ impl ZoroBackbone {
         self
     }
 
+    /// 런타임 LoRA 어댑터를 연결합니다.
+    pub fn with_lora(mut self, lora: Arc<zoro_runtime::lora::LoraOverlay>) -> Result<Self> {
+        self.model = self.model.with_lora(lora)?;
+        Ok(self)
+    }
+
     /// 이 백본이 연 양자화 (`q8` 또는 `pyramid:<배분>`, 측정 중이면 다시 양자화하는 배분 이름)
     pub fn quant(&self) -> String {
         let spec = self.model.spec();
@@ -297,6 +311,22 @@ impl ZoroBackbone {
     /// 지시문과 입력으로 글을 씁니다. 가장 확률이 높은 토큰만 고르므로 같은 입력이면 같은 글이 나옵니다.
     pub fn write(&self, system: &str, user: &str, max_tokens: usize) -> Result<Written> {
         self.write_with(system, user, max_tokens, self.speculation)
+    }
+
+    /// 친근하고 자연스러운 한국어 구어체 시스템 지시문으로 답을 씁니다.
+    pub fn write_colloquial(&self, user: &str, max_tokens: usize) -> Result<Written> {
+        self.write_with(COLLOQUIAL_KO_SYSTEM, user, max_tokens, self.speculation)
+    }
+
+    /// 이미 토크나이징된 프롬프트 ID 열로부터 이어서 생성합니다 (반-온폴리시 프리픽스 롤아웃 · 오프라인 평가용).
+    pub fn generate_ids_with(&self, prompt_ids: &[u32], max_tokens: usize, speculation: Speculation) -> Result<model::GeneratedIds> {
+        let _run = self.lock_run();
+        if self.model.trim_auto() {
+            let decoded = self.tokenizer.decode(prompt_ids).unwrap_or_default();
+            self.model.retrim(&self.tokenizer, zoro_runtime::trim::Langs::of_document(&decoded))?;
+        }
+        let stop = STOP_TOKENS.iter().filter_map(|t| self.tokenizer.token_to_id(t)).collect();
+        self.model.generate(prompt_ids, &GenerateOptions::new(max_tokens, stop).with_speculation(speculation))
     }
 
     /// 추측의 양을 정해서 씁니다. 얼마이든 글은 같고 시간만 달라집니다.
