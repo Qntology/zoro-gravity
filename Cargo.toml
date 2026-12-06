@@ -24,16 +24,17 @@ candle-core = { git = "https://github.com/Qntology/candle-rocm-vulkan", rev = "1
 candle-nn = { git = "https://github.com/Qntology/candle-rocm-vulkan", rev = "15275278fb45b73f38e32f9ea6c300cc45d64295" }
 
 [profile.dev]
+opt-level = 0
 debug = 0
 incremental = true
 [profile.dev.package.zoro-cpu-kernels]
-opt-level = 3
+opt-level = 1
 [profile.dev.package.candle-core]
-opt-level = 3
+opt-level = 1
 [profile.dev.package.candle-nn]
-opt-level = 3
+opt-level = 1
 [profile.dev.package.candle-rocm]
-opt-level = 3
+opt-level = 1
 
 [profile.release]
 opt-level = 3
