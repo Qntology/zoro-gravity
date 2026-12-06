@@ -41,16 +41,22 @@ from safetensors.torch import save_file
 
 try:
     from vha_flashmask import (
+        DEFAULT_DEV_SEED,
         Jev8x32VhaAdapter,
+        PerHeadVhaAdapter,
         VhaReparamAdapter,
         assert_no_fp16_tensors,
+        solve_ipo_3phase,
         verify_seed_allowed,
     )
 except ImportError:  # pragma: no cover - package import fallback
     from scripts.vha_flashmask import (
+        DEFAULT_DEV_SEED,
         Jev8x32VhaAdapter,
+        PerHeadVhaAdapter,
         VhaReparamAdapter,
         assert_no_fp16_tensors,
+        solve_ipo_3phase,
         verify_seed_allowed,
     )
 
@@ -188,12 +194,23 @@ def fisher_encode_waveform(
     return b_idx, all_bands[b_idx]
 
 
-def quantize_rowwise_u8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-row symmetric uint8+128 quantization matching `fisher_stem.rs:408-423`."""
+def quantize_rowwise_u8(w: torch.Tensor, shrinkage_mse: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row symmetric uint8+128 quantization matching `fisher_stem.rs:408-423` with optional KernelQuant `alpha*` shrinkage."""
     orig_shape = w.shape
     w2 = w.float().reshape(orig_shape[0], -1)
     max_abs = w2.abs().amax(dim=1).clamp(min=1e-12)
     scales = (max_abs / 127.0).to(torch.float32)
+    if shrinkage_mse:
+        best_s = scales.clone()
+        best_err = ((torch.clamp(torch.round(w2 / scales.unsqueeze(1)), -127, 127) * scales.unsqueeze(1)) - w2).pow(2).sum(dim=1)
+        for alpha in (0.97, 0.94, 0.91, 0.88, 0.85):
+            cand_s = scales * alpha
+            cand_q = torch.clamp(torch.round(w2 / cand_s.unsqueeze(1)), -127, 127)
+            cand_err = ((cand_q * cand_s.unsqueeze(1)) - w2).pow(2).sum(dim=1)
+            better = cand_err < best_err
+            best_s = torch.where(better, cand_s, best_s)
+            best_err = torch.where(better, cand_err, best_err)
+        scales = best_s
     q = torch.clamp(torch.round(w2 / scales.unsqueeze(1)), -127, 127).to(torch.int32) + 128
     return q.to(torch.uint8).reshape(orig_shape).contiguous(), scales.contiguous()
 
@@ -268,7 +285,7 @@ def cmd_export_fisher(args: argparse.Namespace) -> None:
 
 
 class AvBridgeModule(nn.Module):
-    """PyTorch exact mirror of `zoro-model/src/av_bridge.rs`."""
+    """PyTorch exact mirror of `zoro-model/src/av_bridge.rs` with Virtual-Q Subgroup Sharing VHA."""
 
     def __init__(
         self,
@@ -278,8 +295,10 @@ class AvBridgeModule(nn.Module):
     ) -> None:
         super().__init__()
         self.num_queries = num_queries
-        self.vha: VhaReparamAdapter | None = (
-            VhaReparamAdapter(h_q_phys=NUM_HEADS, h_kv=1, head_dim=HEAD_DIM, delta=vha_delta)
+        self.h_q_phys = NUM_HEADS // 2
+        self.g_q = 2
+        self.vha: VhaReparamAdapter | PerHeadVhaAdapter | None = (
+            VhaReparamAdapter(h_q_phys=self.h_q_phys, h_kv=self.g_q, head_dim=HEAD_DIM, post_rank=2, delta=vha_delta)
             if use_vha
             else None
         )
@@ -291,7 +310,13 @@ class AvBridgeModule(nn.Module):
 
         self.q_norm = nn.LayerNorm(BRIDGE_DIM, eps=NORM_EPS)
         self.kv_norm = nn.LayerNorm(BRIDGE_DIM, eps=NORM_EPS)
-        self.q_proj = nn.Linear(BRIDGE_DIM, BRIDGE_DIM)
+        if use_vha:
+            self.q_proj_phys: nn.Linear | None = nn.Linear(BRIDGE_DIM, self.h_q_phys * HEAD_DIM)
+            self.q_proj: nn.Linear | None = None
+        else:
+            self.q_proj_phys = None
+            self.q_proj = nn.Linear(BRIDGE_DIM, BRIDGE_DIM)
+        # Keep K/V full rank `[512, 512]` (zero KV collapse).
         self.k_proj = nn.Linear(BRIDGE_DIM, BRIDGE_DIM)
         self.v_proj = nn.Linear(BRIDGE_DIM, BRIDGE_DIM)
         self.o_proj = nn.Linear(BRIDGE_DIM, BRIDGE_DIM)
@@ -330,10 +355,15 @@ class AvBridgeModule(nn.Module):
         qn = self.q_norm(self.queries).unsqueeze(0).expand(B, -1, -1)  # [B, ka, 512]
         kn = self.kv_norm(kv_raw)  # [B, nb, 512]
 
-        q_phys = self.q_proj(qn).view(B, self.num_queries, NUM_HEADS, HEAD_DIM)
-        if self.vha is not None:
-            q_phys = self.vha.expand_query_before_norm(q_phys)
-        q = q_phys.transpose(1, 2)
+        if isinstance(self.vha, VhaReparamAdapter) and self.q_proj_phys is not None:
+            q_phys = self.q_proj_phys(qn).view(B, self.num_queries, self.h_q_phys, HEAD_DIM)
+            q_heads = self.vha.expand_query_before_norm(q_phys)
+        else:
+            assert self.q_proj is not None
+            q_heads = self.q_proj(qn).view(B, self.num_queries, NUM_HEADS, HEAD_DIM)
+            if self.vha is not None:
+                q_heads = self.vha.expand_query_before_norm(q_heads)
+        q = q_heads.transpose(1, 2)
         k = self.k_proj(kn).view(B, nb, NUM_HEADS, HEAD_DIM).transpose(1, 2)
         v = self.v_proj(kn).view(B, nb, NUM_HEADS, HEAD_DIM).transpose(1, 2)
 
@@ -371,14 +401,37 @@ class AvBridgeModule(nn.Module):
         }
 
     @torch.no_grad()
+    def enable_vha_from_pretrained(self, vha_delta: float = 0.15) -> "AvBridgeModule":
+        """Attaches zero-drift per-head VHA adapter onto full-rank `q_proj` after `from_safetensors`."""
+        if self.q_proj is None:
+            raise RuntimeError("enable_vha_from_pretrained requires initialized full q_proj")
+        self.vha = PerHeadVhaAdapter(
+            num_heads=NUM_HEADS,
+            head_dim=HEAD_DIM,
+            post_rank=max(1, NUM_HEADS // 2),
+            premix_alpha=0.0,
+            delta=vha_delta,
+        )
+        return self
+
+    @torch.no_grad()
     def absorb_vha_inplace(self) -> "AvBridgeModule":
         """Folds offline VHA Premix/Postmix factors into `q_proj` & `o_proj` in F64 with zero inference overhead."""
         if self.vha is None:
             return self
-        w_q_abs, b_q_abs = self.vha.merge_q_weight_out_in(self.q_proj.weight.data, self.q_proj.bias.data)
-        self.q_proj.weight.data.copy_(w_q_abs)
-        if b_q_abs is not None:
-            self.q_proj.bias.data.copy_(b_q_abs)
+        if self.q_proj_phys is not None:
+            w_q_abs, b_q_abs = self.vha.merge_q_weight_out_in(self.q_proj_phys.weight.data, self.q_proj_phys.bias.data)
+            self.q_proj = nn.Linear(BRIDGE_DIM, BRIDGE_DIM).to(w_q_abs.device)
+            self.q_proj.weight.data.copy_(w_q_abs)
+            if b_q_abs is not None:
+                self.q_proj.bias.data.copy_(b_q_abs)
+            self.q_proj_phys = None
+        else:
+            assert self.q_proj is not None
+            w_q_abs, b_q_abs = self.vha.merge_q_weight_out_in(self.q_proj.weight.data, self.q_proj.bias.data)
+            self.q_proj.weight.data.copy_(w_q_abs)
+            if b_q_abs is not None:
+                self.q_proj.bias.data.copy_(b_q_abs)
         w_o_abs = self.vha.absorb_o_weight_out_in(self.o_proj.weight.data)
         self.o_proj.weight.data.copy_(w_o_abs)
         self.vha = None
@@ -403,7 +456,9 @@ class AvBridgeModule(nn.Module):
         absorbed_overrides: dict[str, torch.Tensor] = {}
         if self.vha is not None:
             with torch.no_grad():
-                wq_a, bq_a = self.vha.merge_q_weight_out_in(self.q_proj.weight.data, self.q_proj.bias.data)
+                q_src = self.q_proj_phys if self.q_proj_phys is not None else self.q_proj
+                assert q_src is not None
+                wq_a, bq_a = self.vha.merge_q_weight_out_in(q_src.weight.data, q_src.bias.data)
                 wo_a = self.vha.absorb_o_weight_out_in(self.o_proj.weight.data)
                 absorbed_overrides["q_proj.weight"] = wq_a
                 if bq_a is not None:
@@ -412,7 +467,7 @@ class AvBridgeModule(nn.Module):
         sd = self.state_dict()
         out: dict[str, torch.Tensor] = {}
         for k, v in sd.items():
-            if k.startswith("vha."):
+            if k.startswith(("vha.", "q_proj_phys.")):
                 continue
             src = absorbed_overrides.get(k, v)
             out_key = "probe.weight" if k == "probe_w" else ("probe.bias" if k == "probe_b" else k)
@@ -420,6 +475,10 @@ class AvBridgeModule(nn.Module):
                 out[out_key] = src.detach().cpu().to(linear_dtype).contiguous()
             else:
                 out[out_key] = src.detach().cpu().to(torch.float32).contiguous()
+        for qk in ("q_proj.weight", "q_proj.bias"):
+            if qk not in out and qk in absorbed_overrides:
+                t = absorbed_overrides[qk].detach().cpu()
+                out[qk] = (t.to(linear_dtype) if qk in linear_weights else t.to(torch.float32)).contiguous()
         return assert_no_fp16_tensors(assert_clean_tensors(out))
 
     @classmethod
@@ -632,12 +691,13 @@ def cmd_stage1(args: argparse.Namespace) -> None:
     arch_to_id = {a: i for i, a in enumerate(arch_list)}
     prev_map = {r["id"]: r for r in train_rows}
 
+    verify_seed_allowed(getattr(args, "seed", DEFAULT_DEV_SEED), bool(getattr(args, "release_seal", False)))
     use_vha = bool(getattr(args, "use_vha", False))
     vha_delta = float(getattr(args, "vha_delta", 0.15))
     if args.resume:
         bridge = AvBridgeModule.from_safetensors(Path(args.resume))
         if use_vha:
-            bridge.vha = VhaReparamAdapter(h_q_phys=NUM_HEADS, h_kv=1, head_dim=HEAD_DIM, delta=vha_delta)
+            bridge.enable_vha_from_pretrained(vha_delta=vha_delta)
         print(f"[stage1] Resumed AvBridge from {args.resume}")
     else:
         bridge = AvBridgeModule(num_queries=NUM_QUERIES, use_vha=use_vha, vha_delta=vha_delta)
@@ -721,7 +781,7 @@ def cmd_stage1(args: argparse.Namespace) -> None:
             torch.nn.utils.clip_grad_norm_(s1_params, 2.0)
             opt.step()
             if bridge.vha is not None:
-                bridge.vha.clip_postmix_spectrum_()
+                bridge.vha.clip_spectrum_()
             tot_loss += float(loss.item())
             n_batches += 1
 
@@ -757,7 +817,7 @@ def load_oracle_or_student_caches(paths: list[Path]) -> dict[str, torch.Tensor]:
 
 
 def cmd_stage2(args: argparse.Namespace) -> None:
-    verify_seed_allowed(args.seed)
+    verify_seed_allowed(args.seed, bool(getattr(args, "release_seal", False)))
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     manifests = [Path(m) for m in args.manifests]
@@ -771,12 +831,7 @@ def cmd_stage2(args: argparse.Namespace) -> None:
 
     bridge = AvBridgeModule.from_safetensors(Path(args.stage1_ckpt))
     if getattr(args, "use_vha", False):
-        bridge.vha = VhaReparamAdapter(
-            h_q_phys=NUM_HEADS,
-            h_kv=1,
-            head_dim=HEAD_DIM,
-            delta=float(getattr(args, "vha_delta", 0.15)),
-        )
+        bridge.enable_vha_from_pretrained(vha_delta=float(getattr(args, "vha_delta", 0.15)))
     rms_mean = float(oracle_cache["token_embd_rms_mean"].float().mean().item())
     norm_mean = float(oracle_cache["token_embd_norm_mean"].float().mean().item())
     if not args.resume_proj:
@@ -858,7 +913,7 @@ def cmd_stage2(args: argparse.Namespace) -> None:
             torch.nn.utils.clip_grad_norm_(bridge.parameters(), 2.0)
             opt.step()
             if bridge.vha is not None:
-                bridge.vha.clip_postmix_spectrum_()
+                bridge.vha.clip_spectrum_()
             tot += float(loss.item())
             nb_steps += 1
 
@@ -994,6 +1049,7 @@ class JevAvHead(nn.Module):
         self.k_bias = nn.Parameter(kb.clone())
         self.scale = sc
         self.vha: Jev8x32VhaAdapter | None = Jev8x32VhaAdapter(delta=vha_delta) if use_vha else None
+        self.vha_k: Jev8x32VhaAdapter | None = Jev8x32VhaAdapter(delta=vha_delta) if use_vha else None
 
         self.register_buffer("init_qw", qw.clone())
         self.register_buffer("init_qb", qb.clone())
@@ -1005,41 +1061,111 @@ class JevAvHead(nn.Module):
         if self.vha is not None:
             q = self.vha(q)
         k = F.linear(e_i, self.k_weight, self.k_bias)  # [M, 256] or [B, M, 256]
+        if self.vha_k is not None:
+            k = self.vha_k(k)
         sc = self.scale if scale is None else scale
         if q.dim() == 1:
             return torch.matmul(k, q) * sc
         return torch.einsum("bmd,bd->bm", k, q) * sc
 
+    def effective_params(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Differentiable F32 effective `(q_w, q_b, k_w, k_b)` for L2 anchoring against init weights."""
+        if self.vha is not None:
+            wq_e, bq_o = self.vha.effective_weight_bias(self.q_weight, self.q_bias)
+            bq_e = self.q_bias if bq_o is None else bq_o
+        else:
+            wq_e, bq_e = self.q_weight, self.q_bias
+        if self.vha_k is not None:
+            wk_e, bk_o = self.vha_k.effective_weight_bias(self.k_weight, self.k_bias)
+            bk_e = self.k_bias if bk_o is None else bk_o
+        else:
+            wk_e, bk_e = self.k_weight, self.k_bias
+        return wq_e, bq_e, wk_e, bk_e
+
     @torch.no_grad()
     def absorb_vha_inplace(self) -> "JevAvHead":
-        """Folds offline 8x32 Kronecker VHA factors into `(q_weight, q_bias)` in F64 with zero overhead."""
-        if self.vha is None:
-            return self
-        w_abs, b_abs = self.vha.absorb(self.q_weight.data, self.q_bias.data)
-        self.q_weight.data.copy_(w_abs)
-        if b_abs is not None:
-            self.q_bias.data.copy_(b_abs)
-        self.vha = None
+        """Folds offline 8x32 Kronecker VHA factors into BOTH `(q_weight, q_bias)` and `(k_weight, k_bias)` in F64."""
+        if self.vha is not None:
+            wq_abs, bq_abs = self.vha.absorb(self.q_weight.data, self.q_bias.data)
+            self.q_weight.data.copy_(wq_abs)
+            if bq_abs is not None:
+                self.q_bias.data.copy_(bq_abs)
+            self.vha = None
+        if self.vha_k is not None:
+            wk_abs, bk_abs = self.vha_k.absorb(self.k_weight.data, self.k_bias.data)
+            self.k_weight.data.copy_(wk_abs)
+            if bk_abs is not None:
+                self.k_bias.data.copy_(bk_abs)
+            self.vha_k = None
         return self
 
     def export_dict(self) -> dict[str, torch.Tensor]:
         qw = self.q_weight.data.float()
         qb = self.q_bias.data.float()
+        kw = self.k_weight.data.float()
+        kb = self.k_bias.data.float()
         if self.vha is not None:
             qw, qb_opt = self.vha.absorb(qw, qb)
             if qb_opt is not None:
                 qb = qb_opt
+        if self.vha_k is not None:
+            kw, kb_opt = self.vha_k.absorb(kw, kb)
+            if kb_opt is not None:
+                kb = kb_opt
         return assert_no_fp16_tensors(
             assert_clean_tensors(
                 {
                     "q.weight": qw,
                     "q.bias": qb,
-                    "k.weight": self.k_weight.data.float(),
-                    "k.bias": self.k_bias.data.float(),
+                    "k.weight": kw,
+                    "k.bias": kb,
                     "scale": torch.tensor([self.scale], dtype=torch.float32),
                 }
             )
         )
+
+
+def calibrate_scale_3axis_scrc(
+    axis_raw_logits: list[list[torch.Tensor]],
+    axis_targets: list[list[int]],
+    delta_alpha: float = 0.05,
+) -> float:
+    """Calibrates scalar logit scale under 3-axis conjunction SCRC (`min_axis p_axis[0] >= 1 - delta_alpha`)."""
+    best_scale = 1.0 / 32.0
+    best_obj = 1e9
+    for cand in np.linspace(0.015, 0.08, 66):
+        cand_f = float(cand)
+        confs: list[float] = []
+        oks: list[float] = []
+        nll_sum = 0.0
+        n_ep = 0
+        for ep_axes, ep_targs in zip(axis_raw_logits, axis_targets):
+            if len(ep_axes) < 3 or len(ep_targs) < 3:
+                continue
+            p_axes = []
+            ok_all = True
+            for raw, t in zip(ep_axes[:3], ep_targs[:3]):
+                sc = raw * cand_f
+                nll_sum += float(F.cross_entropy(sc.unsqueeze(0), torch.tensor([int(t)])).item())
+                pr = torch.softmax(sc, dim=-1).cpu().numpy()
+                p_axes.append(float(pr.max()))
+                if int(pr.argmax()) != int(t):
+                    ok_all = False
+            confs.append(min(p_axes))
+            oks.append(1.0 if ok_all else 0.0)
+            n_ep += 1
+        if n_ep == 0:
+            return best_scale
+        confs_a = np.array(confs, dtype=np.float64)
+        oks_a = np.array(oks, dtype=np.float64)
+        ece, hi_acc, hi_n = compute_ece(confs_a, oks_a)
+        target_cov = 1.0 - float(delta_alpha)
+        penalty = max(0.0, target_cov - hi_acc) * 6.0 if hi_n >= 3 else 0.0
+        obj = (nll_sum / max(1, 3 * n_ep)) + 2.5 * ece + penalty
+        if obj < best_obj:
+            best_obj = obj
+            best_scale = cand_f
+    return best_scale
 
 
 def compute_ece(confs: np.ndarray, correct: np.ndarray, n_bins: int = 10) -> tuple[float, float, int]:
@@ -1083,7 +1209,7 @@ def collate_option_batch(
 
 
 def cmd_stage3(args: argparse.Namespace) -> None:
-    verify_seed_allowed(args.seed)
+    verify_seed_allowed(args.seed, bool(getattr(args, "release_seal", False)))
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     manifests = [Path(m) for m in args.manifests]
@@ -1109,15 +1235,24 @@ def cmd_stage3(args: argparse.Namespace) -> None:
 
     best_score = -1e9
     best_sd: dict[str, torch.Tensor] | None = None
+    ipo_buckets: list[list[int]] = []
+    if int(getattr(args, "ipo_phase", 0)) > 0 and train_rows:
+        opt_weights = [float(len(r.get("options", []))) or 1.0 for r in train_rows]
+        n_parts = max(1, (len(train_rows) + args.batch_size - 1) // max(1, args.batch_size))
+        ipo_buckets = solve_ipo_3phase(opt_weights, num_parts=n_parts, kappa=args.batch_size)
 
     for epoch in range(1, args.epochs + 1):
         head.train()
-        perm = np.random.permutation(len(train_rows))
+        if ipo_buckets:
+            b_perm = np.random.permutation(len(ipo_buckets))
+            batches = [[train_rows[i] for i in ipo_buckets[bi]] for bi in b_perm if ipo_buckets[bi]]
+        else:
+            perm = np.random.permutation(len(train_rows))
+            batches = [[train_rows[i] for i in perm[start : start + args.batch_size]] for start in range(0, len(train_rows), args.batch_size)]
         decay = max(0.25, 1.0 - 0.75 * (epoch - 1) / max(1, args.epochs - 1))
         tot_loss = 0.0
         nb = 0
-        for start in range(0, len(train_rows), args.batch_size):
-            batch = [train_rows[i] for i in perm[start : start + args.batch_size]]
+        for batch in batches:
             hq, ei, opt_mask, targ, olog, has_oracle = collate_option_batch(batch, student, oracle)
             B, max_m, _ = ei.shape
 
@@ -1144,48 +1279,59 @@ def cmd_stage3(args: argparse.Namespace) -> None:
                     )
             loss_kl = torch.stack(kl_terms).mean() if kl_terms else torch.tensor(0.0)
 
-            # Forward / Reversed order consistency + direct reversed supervision on every batch
-            ce_rev_terms = []
-            margin_rev_terms = []
-            kl_rev_terms = []
-            sym_terms = []
-            for i, r in enumerate(batch):
-                if f"{r['id']}.h_q_rev" in student:
-                    m = int(opt_mask[i].sum().item())
-                    t_rev = m - 1 - int(targ[i].item())
-                    l_rev = head.forward_logits(
-                        student[f"{r['id']}.h_q_rev"].float(),
-                        student[f"{r['id']}.e_i_rev"].float(),
-                    )
-                    l_fwd = logits[i, :m]
-                    ce_rev_terms.append(F.cross_entropy(l_rev.unsqueeze(0), torch.tensor([t_rev])))
-                    true_r = l_rev[t_rev]
-                    other_mask_r = torch.ones(m, dtype=torch.bool)
-                    other_mask_r[t_rev] = False
-                    other_max_r = l_rev.masked_fill(~other_mask_r, -1e9).max()
-                    margin_rev_terms.append(F.relu(2.0 - (true_r - other_max_r)))
-                    if has_oracle[i]:
-                        ol_rev = torch.flip(olog[i, :m], dims=[0])
+            # Batched Forward / Reversed order consistency + direct reversed supervision
+            rev_idxs = [i for i, r in enumerate(batch) if f"{r['id']}.h_q_rev" in student]
+            if rev_idxs:
+                hq_r = torch.stack([student[f"{batch[i]['id']}.h_q_rev"].float() for i in rev_idxs])
+                ei_r_list = [student[f"{batch[i]['id']}.e_i_rev"].float() for i in rev_idxs]
+                max_mr = max(x.shape[0] for x in ei_r_list)
+                ei_r = torch.zeros(len(rev_idxs), max_mr, ZORO_DIM, dtype=torch.float32)
+                mask_r = torch.zeros(len(rev_idxs), max_mr, dtype=torch.bool)
+                t_rev_l = []
+                for bi_r, (orig_i, ex_r) in enumerate(zip(rev_idxs, ei_r_list)):
+                    m_i = int(opt_mask[orig_i].sum().item())
+                    ei_r[bi_r, : ex_r.shape[0]] = ex_r
+                    mask_r[bi_r, :m_i] = True
+                    t_rev_l.append(m_i - 1 - int(targ[orig_i].item()))
+                targ_r = torch.tensor(t_rev_l, dtype=torch.long)
+                logits_r = head.forward_logits(hq_r, ei_r).masked_fill(~mask_r, -1e9)
+                loss_ce_rev = F.cross_entropy(logits_r, targ_r)
+                true_r = logits_r.gather(1, targ_r.unsqueeze(1)).squeeze(1)
+                mask_true_r = F.one_hot(targ_r, num_classes=max_mr).bool()
+                other_max_r = logits_r.masked_fill(mask_true_r | (~mask_r), -1e9).max(dim=1).values
+                loss_margin_rev = F.relu(2.0 - (true_r - other_max_r)).mean()
+
+                kl_rev_terms = []
+                sym_terms = []
+                for bi_r, orig_i in enumerate(rev_idxs):
+                    m_i = int(opt_mask[orig_i].sum().item())
+                    l_r_slice = logits_r[bi_r, :m_i]
+                    l_f_slice = logits[orig_i, :m_i]
+                    if has_oracle[orig_i]:
+                        ol_rev = torch.flip(olog[orig_i, :m_i], dims=[0])
                         kl_rev_terms.append(
                             F.kl_div(
-                                F.log_softmax(l_rev / 1.5, dim=-1),
+                                F.log_softmax(l_r_slice / 1.5, dim=-1),
                                 F.softmax(ol_rev / 1.5, dim=-1),
                                 reduction="sum",
                             )
                         )
-                    sym_terms.append(F.mse_loss(l_fwd, torch.flip(l_rev, dims=[0])))
+                    sym_terms.append(F.mse_loss(l_f_slice, torch.flip(l_r_slice, dims=[0])))
+                loss_kl_rev = torch.stack(kl_rev_terms).mean() if kl_rev_terms else torch.tensor(0.0)
+                loss_sym = torch.stack(sym_terms).mean()
+            else:
+                loss_ce_rev = torch.tensor(0.0)
+                loss_margin_rev = torch.tensor(0.0)
+                loss_kl_rev = torch.tensor(0.0)
+                loss_sym = torch.tensor(0.0)
 
-            loss_ce_rev = torch.stack(ce_rev_terms).mean() if ce_rev_terms else torch.tensor(0.0)
-            loss_margin_rev = torch.stack(margin_rev_terms).mean() if margin_rev_terms else torch.tensor(0.0)
-            loss_kl_rev = torch.stack(kl_rev_terms).mean() if kl_rev_terms else torch.tensor(0.0)
-            loss_sym = torch.stack(sym_terms).mean() if sym_terms else torch.tensor(0.0)
-
-            # L2 anchor to original text `jev_head` so semantic option projections stay grounded
+            # L2 anchor on EFFECTIVE absorbed parameters so Q/K projections stay grounded
+            wq_eff, bq_eff, wk_eff, bk_eff = head.effective_params()
             loss_anchor = 5e-3 * (
-                F.mse_loss(head.q_weight, head.init_qw)
-                + F.mse_loss(head.k_weight, head.init_kw)
-                + F.mse_loss(head.q_bias, head.init_qb)
-                + F.mse_loss(head.k_bias, head.init_kb)
+                F.mse_loss(wq_eff, head.init_qw)
+                + F.mse_loss(wk_eff, head.init_kw)
+                + F.mse_loss(bq_eff, head.init_qb)
+                + F.mse_loss(bk_eff, head.init_kb)
             )
 
             loss = (
@@ -1201,7 +1347,9 @@ def cmd_stage3(args: argparse.Namespace) -> None:
             torch.nn.utils.clip_grad_norm_(head.parameters(), 2.0)
             opt.step()
             if head.vha is not None:
-                head.vha.clip_postmix_spectrum_()
+                head.vha.clip_spectrum_()
+            if head.vha_k is not None:
+                head.vha_k.clip_spectrum_()
             tot_loss += float(loss.item())
             nb += 1
 
@@ -1239,27 +1387,33 @@ def cmd_stage3(args: argparse.Namespace) -> None:
                 val_raw_logits.append(head.forward_logits(student[f"{sid}.h_q_rev"].float(), student[f"{sid}.e_i_rev"].float(), scale=1.0))
                 val_targets.append(m - 1 - t)
 
-        best_scale = 1.0 / 32.0
-        best_cal_obj = 1e9
-        for cand in np.linspace(0.015, 0.08, 66):
-            cand_f = float(cand)
-            nll_sum = 0.0
-            confs = []
-            correct = []
-            for raw, t in zip(val_raw_logits, val_targets):
-                sc = raw * cand_f
-                nll_sum += float(F.cross_entropy(sc.unsqueeze(0), torch.tensor([t])).item())
-                pr = torch.softmax(sc, dim=-1).numpy()
-                confs.append(float(pr.max()))
-                correct.append(float(int(pr.argmax()) == t))
-            nll = nll_sum / max(1, len(val_raw_logits))
-            ece, hi_acc, hi_n = compute_ece(np.array(confs, dtype=np.float64), np.array(correct, dtype=np.float64))
-            penalty = max(0.0, 0.95 - hi_acc) * 5.0 if hi_n >= 5 else 0.0
-            obj = nll + 2.5 * ece + penalty
-            if obj < best_cal_obj:
-                best_cal_obj = obj
-                best_scale = cand_f
-        head.scale = best_scale
+        if bool(getattr(args, "scrc_3axis", False)) and len(val_raw_logits) >= 3:
+            n_grp = len(val_raw_logits) // 3
+            axis_raw = [val_raw_logits[i * 3 : (i + 1) * 3] for i in range(n_grp)]
+            axis_tgs = [val_targets[i * 3 : (i + 1) * 3] for i in range(n_grp)]
+            head.scale = calibrate_scale_3axis_scrc(axis_raw, axis_tgs, delta_alpha=0.05)
+        else:
+            best_scale = 1.0 / 32.0
+            best_cal_obj = 1e9
+            for cand in np.linspace(0.015, 0.08, 66):
+                cand_f = float(cand)
+                nll_sum = 0.0
+                confs = []
+                correct = []
+                for raw, t in zip(val_raw_logits, val_targets):
+                    sc = raw * cand_f
+                    nll_sum += float(F.cross_entropy(sc.unsqueeze(0), torch.tensor([t])).item())
+                    pr = torch.softmax(sc, dim=-1).numpy()
+                    confs.append(float(pr.max()))
+                    correct.append(float(int(pr.argmax()) == t))
+                nll = nll_sum / max(1, len(val_raw_logits))
+                ece, hi_acc, hi_n = compute_ece(np.array(confs, dtype=np.float64), np.array(correct, dtype=np.float64))
+                penalty = max(0.0, 0.95 - hi_acc) * 5.0 if hi_n >= 5 else 0.0
+                obj = nll + 2.5 * ece + penalty
+                if obj < best_cal_obj:
+                    best_cal_obj = obj
+                    best_scale = cand_f
+            head.scale = best_scale
 
     final_val = evaluate_head_split(head, val_rows, student)
     out_path = Path(args.out)
@@ -1398,7 +1552,8 @@ def main() -> None:
     s1.add_argument("--epochs", type=int, default=80)
     s1.add_argument("--batch-size", type=int, default=32)
     s1.add_argument("--lr", type=float, default=4e-4)
-    s1.add_argument("--seed", type=int, default=42)
+    s1.add_argument("--seed", type=int, default=DEFAULT_DEV_SEED)
+    s1.add_argument("--release-seal", action="store_true")
     s1.add_argument("--use-vha", action="store_true")
     s1.add_argument("--vha-delta", type=float, default=0.15)
     s1.add_argument("--ipo-phase", type=int, default=0)
@@ -1414,7 +1569,8 @@ def main() -> None:
     s2.add_argument("--epochs", type=int, default=100)
     s2.add_argument("--batch-size", type=int, default=32)
     s2.add_argument("--lr", type=float, default=4e-4)
-    s2.add_argument("--seed", type=int, default=42)
+    s2.add_argument("--seed", type=int, default=DEFAULT_DEV_SEED)
+    s2.add_argument("--release-seal", action="store_true")
     s2.add_argument("--use-vha", action="store_true")
     s2.add_argument("--vha-delta", type=float, default=0.15)
     s2.add_argument("--ipo-phase", type=int, default=0)
@@ -1435,7 +1591,9 @@ def main() -> None:
     s3.add_argument("--epochs", type=int, default=120)
     s3.add_argument("--batch-size", type=int, default=32)
     s3.add_argument("--lr", type=float, default=3e-4)
-    s3.add_argument("--seed", type=int, default=42)
+    s3.add_argument("--seed", type=int, default=DEFAULT_DEV_SEED)
+    s3.add_argument("--release-seal", action="store_true")
+    s3.add_argument("--scrc-3axis", action="store_true")
     s3.add_argument("--use-vha", action="store_true")
     s3.add_argument("--vha-delta", type=float, default=0.15)
     s3.add_argument("--ipo-phase", type=int, default=0)

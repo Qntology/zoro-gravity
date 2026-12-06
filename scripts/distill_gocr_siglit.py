@@ -25,9 +25,23 @@ from PIL import Image, ImageDraw, ImageFilter
 from safetensors.torch import load_file, save_file
 
 try:
-    from vha_flashmask import VhaReparamAdapter, assert_no_fp16_tensors
+    from vha_flashmask import (
+        DEFAULT_DEV_SEED,
+        PerHeadVhaAdapter,
+        VhaReparamAdapter,
+        assert_no_fp16_tensors,
+        solve_ipo_3phase,
+        verify_seed_allowed,
+    )
 except ImportError:  # pragma: no cover - package import fallback
-    from scripts.vha_flashmask import VhaReparamAdapter, assert_no_fp16_tensors
+    from scripts.vha_flashmask import (
+        DEFAULT_DEV_SEED,
+        PerHeadVhaAdapter,
+        VhaReparamAdapter,
+        assert_no_fp16_tensors,
+        solve_ipo_3phase,
+        verify_seed_allowed,
+    )
 
 ZONE_QUERIES = {
     "form": [
@@ -139,7 +153,7 @@ def load_raw_grid(path: str):
     r, c, d = struct.unpack("<III", raw[:12])
     dt = "<f2" if path.endswith(".raw16.bin") else "<f4"
     arr = np.frombuffer(raw[12:], dtype=dt)[: r * c * d].reshape(r, c, d)
-    return r, c, torch.from_numpy(arr.copy()).to(torch.float16)
+    return r, c, torch.from_numpy(arr.copy()).to(torch.bfloat16)
 
 
 def find_raw_bin(raw_dir: Path, stem: str, maxp: int) -> Path | None:
@@ -161,21 +175,24 @@ def glob_raw_bins(raw_dir: Path, maxp: int) -> list[Path]:
 
 
 def load_teacher_page_targets(path: str, target_rows: int, target_cols: int):
-    """학습 전용 SigLIP2 교사 격자를 CogViT 해상도로 보간한 뒤 [N,N] Gram 과 pooled/mean_patch 만 fp16 으로 보관."""
+    """학습 전용 SigLIP2 교사 격자를 CogViT 해상도로 보간(다운샘플링 시 area 보존)한 뒤 [N,N] Gram 과 pooled/mean_patch 를 BF16 으로 보관."""
     raw = Path(path).read_bytes()
     r, c, d = struct.unpack("<III", raw[:12])
     arr = np.frombuffer(raw[12:], dtype="<f4")
     patches = torch.from_numpy(arr[: r * c * d].copy()).reshape(r, c, d)
-    pooled = F.normalize(torch.from_numpy(arr[r * c * d : r * c * d + d].copy()), dim=-1).to(torch.float16)
+    pooled = F.normalize(torch.from_numpy(arr[r * c * d : r * c * d + d].copy()), dim=-1).to(torch.bfloat16)
     if (r, c) != (target_rows, target_cols):
         grid = patches.permute(2, 0, 1).unsqueeze(0)  # [1, D, r, c]
-        interp = F.interpolate(grid, size=(target_rows, target_cols), mode="bilinear", align_corners=False)
+        if target_rows <= r and target_cols <= c:
+            interp = F.interpolate(grid, size=(target_rows, target_cols), mode="area")
+        else:
+            interp = F.interpolate(grid, size=(target_rows, target_cols), mode="bilinear", align_corners=False)
         t_flat = interp.squeeze(0).permute(1, 2, 0).reshape(target_rows * target_cols, d)
     else:
         t_flat = patches.reshape(target_rows * target_cols, d)
     t_norm = F.normalize(t_flat, dim=-1)
-    t_mean = F.normalize(t_norm.mean(dim=0), dim=-1).to(torch.float16)
-    t_gram = (t_norm @ t_norm.T).to(torch.float16)
+    t_mean = F.normalize(t_norm.mean(dim=0), dim=-1).to(torch.bfloat16)
+    t_gram = (t_norm @ t_norm.T).to(torch.bfloat16)
     return t_gram, t_pooled_compat(pooled), t_mean
 
 
@@ -188,8 +205,8 @@ def load_teacher_symbol_targets(path: str):
     r, c, d = struct.unpack("<III", raw[:12])
     arr = np.frombuffer(raw[12:], dtype="<f4")
     patches = torch.from_numpy(arr[: r * c * d].copy()).reshape(r * c, d)
-    t_mean = F.normalize(patches.mean(dim=0), dim=-1).to(torch.float16)
-    t_pooled = F.normalize(torch.from_numpy(arr[r * c * d : r * c * d + d].copy()), dim=-1).to(torch.float16)
+    t_mean = F.normalize(patches.mean(dim=0), dim=-1).to(torch.bfloat16)
+    t_pooled = F.normalize(torch.from_numpy(arr[r * c * d : r * c * d + d].copy()), dim=-1).to(torch.bfloat16)
     return t_pooled, t_mean
 
 
@@ -393,11 +410,27 @@ class PySiglitHead(nn.Module):
         self.num_heads = num_heads
         self.mlp_dim = mlp_dim
         self.use_pos_2d = use_pos_2d
-        self.vha = (
-            VhaReparamAdapter(h_q_phys=num_heads, h_kv=1, head_dim=dim // num_heads, delta=vha_delta)
-            if use_vha
-            else None
-        )
+        if use_vha:
+            if num_heads % 2 != 0:
+                raise ValueError(f"num_heads={num_heads} must be even for Virtual-Q Subgroup Sharing")
+            self.h_q_phys = num_heads // 2
+            self.g_q = 2
+            self.vha: VhaReparamAdapter | PerHeadVhaAdapter | None = VhaReparamAdapter(
+                h_q_phys=self.h_q_phys,
+                h_kv=self.g_q,
+                head_dim=dim // num_heads,
+                post_rank=max(1, num_heads // 4),
+                delta=vha_delta,
+            )
+            self.vision_map_q_phys_weight: nn.Parameter | None = nn.Parameter(torch.empty(dim // 2, dim))
+            self.vision_map_q_phys_bias: nn.Parameter | None = nn.Parameter(torch.zeros(dim // 2))
+            nn.init.xavier_uniform_(self.vision_map_q_phys_weight)
+        else:
+            self.h_q_phys = num_heads
+            self.g_q = 1
+            self.vha = None
+            self.vision_map_q_phys_weight = None
+            self.vision_map_q_phys_bias = None
 
         self.vision_pos_proj = nn.Linear(4, in_dim)
         self.vision_pos_scale = nn.Parameter(torch.tensor([0.1], dtype=torch.float32))
@@ -464,10 +497,18 @@ class PySiglitHead(nn.Module):
         vp = self.vision_map_out_proj(v_heads.reshape(-1, d))
         patches = vp + self._map_mlp(self.vision_map_layernorm(vp))
 
-        q_phys = F.linear(self.vision_map_probe.reshape(1, d), w_q, b_q).reshape(1, nh, hd)
-        if self.vha is not None:
-            q_phys = self.vha.expand_query_before_norm(q_phys)
-        q = q_phys.transpose(0, 1)
+        if isinstance(self.vha, VhaReparamAdapter) and self.vision_map_q_phys_weight is not None and self.vision_map_q_phys_bias is not None:
+            q_phys = F.linear(
+                self.vision_map_probe.reshape(1, d),
+                self.vision_map_q_phys_weight,
+                self.vision_map_q_phys_bias,
+            ).reshape(1, self.h_q_phys, hd)
+            q_heads = self.vha.expand_query_before_norm(q_phys)
+        else:
+            q_heads = F.linear(self.vision_map_probe.reshape(1, d), w_q, b_q).reshape(1, nh, hd)
+            if self.vha is not None:
+                q_heads = self.vha.expand_query_before_norm(q_heads)
+        q = q_heads.transpose(0, 1)
         k = F.linear(h0, w_k, b_k).reshape(-1, nh, hd).transpose(0, 1)
         v = v_all.reshape(-1, nh, hd).transpose(0, 1)
         attn = F.softmax((q @ k.transpose(-2, -1)) / math.sqrt(hd), dim=-1) @ v
@@ -531,13 +572,35 @@ class PySiglitHead(nn.Module):
         ]
 
     @torch.no_grad()
+    def enable_vha_from_pretrained(self, vha_delta: float = 0.15) -> "PySiglitHead":
+        """Attaches zero-drift per-head VHA adapter after `apply_exported_state` warm-start."""
+        self.vision_map_q_phys_weight = None
+        self.vision_map_q_phys_bias = None
+        self.h_q_phys = self.num_heads
+        self.g_q = 1
+        self.vha = PerHeadVhaAdapter(
+            num_heads=self.num_heads,
+            head_dim=self.dim // self.num_heads,
+            post_rank=max(1, self.num_heads // 2),
+            premix_alpha=0.0,
+            delta=vha_delta,
+        )
+        return self
+
+    @torch.no_grad()
     def absorb_vha_inplace(self) -> "PySiglitHead":
         """Folds offline VHA Premix/Postmix factors into `vision_map_in_proj` (Q) & `vision_map_out_proj` in F64."""
         if self.vha is None:
             return self
         d = self.dim
-        w_q, _, _ = self.vision_map_in_proj_weight.data.chunk(3, dim=0)
-        b_q, _, _ = self.vision_map_in_proj_bias.data.chunk(3, dim=0)
+        if isinstance(self.vha, VhaReparamAdapter) and self.vision_map_q_phys_weight is not None and self.vision_map_q_phys_bias is not None:
+            w_q = self.vision_map_q_phys_weight.data
+            b_q = self.vision_map_q_phys_bias.data
+            self.vision_map_q_phys_weight = None
+            self.vision_map_q_phys_bias = None
+        else:
+            w_q, _, _ = self.vision_map_in_proj_weight.data.chunk(3, dim=0)
+            b_q, _, _ = self.vision_map_in_proj_bias.data.chunk(3, dim=0)
         w_q_abs, b_q_abs = self.vha.merge_q_weight_out_in(w_q, b_q)
         self.vision_map_in_proj_weight.data[:d].copy_(w_q_abs)
         if b_q_abs is not None:
@@ -557,8 +620,12 @@ class PySiglitHead(nn.Module):
                 d = self.dim
                 w_in = self.vision_map_in_proj_weight.data.clone()
                 b_in = self.vision_map_in_proj_bias.data.clone()
-                w_q, _, _ = w_in.chunk(3, dim=0)
-                b_q, _, _ = b_in.chunk(3, dim=0)
+                if isinstance(self.vha, VhaReparamAdapter) and self.vision_map_q_phys_weight is not None and self.vision_map_q_phys_bias is not None:
+                    w_q = self.vision_map_q_phys_weight.data
+                    b_q = self.vision_map_q_phys_bias.data
+                else:
+                    w_q, _, _ = w_in.chunk(3, dim=0)
+                    b_q, _, _ = b_in.chunk(3, dim=0)
                 w_q_abs, b_q_abs = self.vha.merge_q_weight_out_in(w_q, b_q)
                 w_in[:d].copy_(w_q_abs)
                 if b_q_abs is not None:
@@ -583,6 +650,10 @@ class PySiglitHead(nn.Module):
             "vision.ctx_proj.bias",
             "vision.ctx_gate",
         }
+        # Loaded checkpoints are already merged: clear any active VHA wrappers to prevent double application.
+        self.vha = None
+        self.vision_map_q_phys_weight = None
+        self.vision_map_q_phys_bias = None
         with torch.no_grad():
             for name, param in self._export_params():
                 if name in state:
@@ -886,6 +957,12 @@ def cmd_train(args):
                 zmask, _ = box_patch_labels(gt["gt"], gt["width"], gt["height"], r, c)
                 val_pages.append({"rows": r, "cols": c, "feat": feat, "zone_mask": zmask})
 
+    verify_seed_allowed(int(getattr(args, "seed", DEFAULT_DEV_SEED)), bool(getattr(args, "release_seal", False)))
+    torch.manual_seed(int(getattr(args, "seed", DEFAULT_DEV_SEED)))
+    np.random.seed(int(getattr(args, "seed", DEFAULT_DEV_SEED)))
+    random.seed(int(getattr(args, "seed", DEFAULT_DEV_SEED)))
+    use_vha = bool(getattr(args, "use_vha_flashmask", False))
+    vha_delta = float(getattr(args, "vha_delta", 0.15))
     model = PySiglitHead(
         in_dim=1024,
         text_in_dim=1536,
@@ -893,11 +970,13 @@ def cmd_train(args):
         num_heads=args.num_heads,
         mlp_dim=args.mlp_dim,
         use_pos_2d=True,
-        use_vha=bool(getattr(args, "use_vha_flashmask", False)),
-        vha_delta=float(getattr(args, "vha_delta", 0.15)),
+        use_vha=use_vha,
+        vha_delta=vha_delta,
     )
     if args.init_from and Path(args.init_from).is_file():
         model.apply_exported_state(load_file(args.init_from))
+        if use_vha:
+            model.enable_vha_from_pretrained(vha_delta=vha_delta)
         print(f"Warm-started model weights from {args.init_from}")
     if args.ctx_gate_max >= 0:
         model.vision_ctx_gate.data.clamp_(-args.ctx_gate_max, args.ctx_gate_max)
@@ -908,17 +987,27 @@ def cmd_train(args):
     all_page_phrases = [txt for p in pages for _, txt in p["text_boxes"]]
     pid_clean_ids = [idx for idx, p in enumerate(pages) if p["clean_id"] is None and not p["is_doc"]]
     pid_aug_ids = [idx for idx, p in enumerate(pages) if p["clean_id"] is not None and not p["is_doc"]]
+    ipo_buckets: list[list[int]] = []
+    if int(getattr(args, "ipo_phase", 0)) > 0 and pages:
+        page_costs = [float(p["rows"] * p["cols"]) for p in pages]
+        n_parts = max(1, (len(pages) + args.batch_pages - 1) // max(1, args.batch_pages))
+        ipo_buckets = solve_ipo_3phase(page_costs, num_parts=n_parts, kappa=args.batch_pages)
 
     for epoch in range(1, args.epochs + 1):
         model.train()
-        order = list(range(len(pages)))
-        rng.shuffle(order)
+        if ipo_buckets:
+            b_perm = list(range(len(ipo_buckets)))
+            rng.shuffle(b_perm)
+            epoch_batches = [list(ipo_buckets[bi]) for bi in b_perm if ipo_buckets[bi]]
+        else:
+            order = list(range(len(pages)))
+            rng.shuffle(order)
+            epoch_batches = [order[start : start + args.batch_pages] for start in range(0, len(order), args.batch_pages)]
 
         tot_loss = 0.0
         n_steps = 0
 
-        for start in range(0, len(order), args.batch_pages):
-            batch_ids = order[start : start + args.batch_pages]
+        for batch_ids in epoch_batches:
             # Guarantee >=2 clean P&ID masters per step so inter-master separation learns steadily
             if len(pid_clean_ids) >= 2:
                 m_picks = rng.sample(pid_clean_ids, 2)
@@ -1179,7 +1268,7 @@ def cmd_train(args):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
             if model.vha is not None:
-                model.vha.clip_postmix_spectrum_()
+                model.vha.clip_spectrum_()
             if args.ctx_gate_max >= 0:
                 model.vision_ctx_gate.data.clamp_(-args.ctx_gate_max, args.ctx_gate_max)
 
@@ -1333,6 +1422,8 @@ def main():
     p2.add_argument("--use-vha-flashmask", action="store_true")
     p2.add_argument("--vha-delta", type=float, default=0.15)
     p2.add_argument("--ipo-phase", type=int, default=0)
+    p2.add_argument("--seed", type=int, default=DEFAULT_DEV_SEED)
+    p2.add_argument("--release-seal", action="store_true")
     p2.add_argument("--out", nargs="+", required=True)
 
     args = ap.parse_args()
