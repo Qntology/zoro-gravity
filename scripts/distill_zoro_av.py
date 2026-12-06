@@ -39,6 +39,21 @@ from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+try:
+    from vha_flashmask import (
+        Jev8x32VhaAdapter,
+        VhaReparamAdapter,
+        assert_no_fp16_tensors,
+        verify_seed_allowed,
+    )
+except ImportError:  # pragma: no cover - package import fallback
+    from scripts.vha_flashmask import (
+        Jev8x32VhaAdapter,
+        VhaReparamAdapter,
+        assert_no_fp16_tensors,
+        verify_seed_allowed,
+    )
+
 DEFAULT_EG2_SNAP = (
     r"C:\Users\lp\.cache\huggingface\hub\models--google--embeddinggemma-2"
     r"\snapshots\f9972ac22e696a105c482202646979e33e4b5a1e"
@@ -255,9 +270,19 @@ def cmd_export_fisher(args: argparse.Namespace) -> None:
 class AvBridgeModule(nn.Module):
     """PyTorch exact mirror of `zoro-model/src/av_bridge.rs`."""
 
-    def __init__(self, num_queries: int = NUM_QUERIES) -> None:
+    def __init__(
+        self,
+        num_queries: int = NUM_QUERIES,
+        use_vha: bool = False,
+        vha_delta: float = 0.15,
+    ) -> None:
         super().__init__()
         self.num_queries = num_queries
+        self.vha: VhaReparamAdapter | None = (
+            VhaReparamAdapter(h_q_phys=NUM_HEADS, h_kv=1, head_dim=HEAD_DIM, delta=vha_delta)
+            if use_vha
+            else None
+        )
         self.queries = nn.Parameter(torch.randn(num_queries, BRIDGE_DIM) * 0.02)
         self.in_proj = nn.Linear(FISHER_DIM, BRIDGE_DIM)
         self.in_norm = nn.LayerNorm(BRIDGE_DIM, eps=NORM_EPS)
@@ -305,7 +330,10 @@ class AvBridgeModule(nn.Module):
         qn = self.q_norm(self.queries).unsqueeze(0).expand(B, -1, -1)  # [B, ka, 512]
         kn = self.kv_norm(kv_raw)  # [B, nb, 512]
 
-        q = self.q_proj(qn).view(B, self.num_queries, NUM_HEADS, HEAD_DIM).transpose(1, 2)
+        q_phys = self.q_proj(qn).view(B, self.num_queries, NUM_HEADS, HEAD_DIM)
+        if self.vha is not None:
+            q_phys = self.vha.expand_query_before_norm(q_phys)
+        q = q_phys.transpose(1, 2)
         k = self.k_proj(kn).view(B, nb, NUM_HEADS, HEAD_DIM).transpose(1, 2)
         v = self.v_proj(kn).view(B, nb, NUM_HEADS, HEAD_DIM).transpose(1, 2)
 
@@ -313,7 +341,10 @@ class AvBridgeModule(nn.Module):
         if key_mask is not None:
             scores = scores.masked_fill(~key_mask.view(B, 1, 1, nb), -1e9)
         attn = torch.softmax(scores, dim=-1)
-        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, self.num_queries, BRIDGE_DIM)
+        ctx_heads = torch.matmul(attn, v).transpose(1, 2).contiguous()
+        if self.vha is not None:
+            ctx_heads = self.vha.mix_heads(ctx_heads)
+        ctx = ctx_heads.reshape(B, self.num_queries, BRIDGE_DIM)
 
         z = self.queries.unsqueeze(0) + self.o_proj(ctx)
         z = z + self.ffn_fc2(F.gelu(self.ffn_fc1(self.ffn_norm(z)), approximate="none"))
@@ -339,6 +370,20 @@ class AvBridgeModule(nn.Module):
             "soft_tokens": soft_tokens,
         }
 
+    @torch.no_grad()
+    def absorb_vha_inplace(self) -> "AvBridgeModule":
+        """Folds offline VHA Premix/Postmix factors into `q_proj` & `o_proj` in F64 with zero inference overhead."""
+        if self.vha is None:
+            return self
+        w_q_abs, b_q_abs = self.vha.merge_q_weight_out_in(self.q_proj.weight.data, self.q_proj.bias.data)
+        self.q_proj.weight.data.copy_(w_q_abs)
+        if b_q_abs is not None:
+            self.q_proj.bias.data.copy_(b_q_abs)
+        w_o_abs = self.vha.absorb_o_weight_out_in(self.o_proj.weight.data)
+        self.o_proj.weight.data.copy_(w_o_abs)
+        self.vha = None
+        return self
+
     def export_safetensors_dict(self, linear_dtype: torch.dtype = torch.bfloat16) -> dict[str, torch.Tensor]:
         if linear_dtype == torch.float16:
             raise ValueError("linear_dtype cannot be float16")
@@ -355,15 +400,27 @@ class AvBridgeModule(nn.Module):
             "proj_fc1.weight",
             "proj_fc2.weight",
         }
+        absorbed_overrides: dict[str, torch.Tensor] = {}
+        if self.vha is not None:
+            with torch.no_grad():
+                wq_a, bq_a = self.vha.merge_q_weight_out_in(self.q_proj.weight.data, self.q_proj.bias.data)
+                wo_a = self.vha.absorb_o_weight_out_in(self.o_proj.weight.data)
+                absorbed_overrides["q_proj.weight"] = wq_a
+                if bq_a is not None:
+                    absorbed_overrides["q_proj.bias"] = bq_a
+                absorbed_overrides["o_proj.weight"] = wo_a
         sd = self.state_dict()
         out: dict[str, torch.Tensor] = {}
         for k, v in sd.items():
+            if k.startswith("vha."):
+                continue
+            src = absorbed_overrides.get(k, v)
             out_key = "probe.weight" if k == "probe_w" else ("probe.bias" if k == "probe_b" else k)
             if out_key in linear_weights:
-                out[out_key] = v.detach().cpu().to(linear_dtype).contiguous()
+                out[out_key] = src.detach().cpu().to(linear_dtype).contiguous()
             else:
-                out[out_key] = v.detach().cpu().to(torch.float32).contiguous()
-        return assert_clean_tensors(out)
+                out[out_key] = src.detach().cpu().to(torch.float32).contiguous()
+        return assert_no_fp16_tensors(assert_clean_tensors(out))
 
     @classmethod
     def from_safetensors(cls, path: Path) -> "AvBridgeModule":
@@ -556,6 +613,7 @@ def eval_stage1_probe(bridge: AvBridgeModule, rows: list[dict[str, Any]], fisher
 
 
 def cmd_stage1(args: argparse.Namespace) -> None:
+    verify_seed_allowed(args.seed)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     manifests = [Path(m) for m in args.manifests]
@@ -574,11 +632,15 @@ def cmd_stage1(args: argparse.Namespace) -> None:
     arch_to_id = {a: i for i, a in enumerate(arch_list)}
     prev_map = {r["id"]: r for r in train_rows}
 
+    use_vha = bool(getattr(args, "use_vha", False))
+    vha_delta = float(getattr(args, "vha_delta", 0.15))
     if args.resume:
         bridge = AvBridgeModule.from_safetensors(Path(args.resume))
+        if use_vha:
+            bridge.vha = VhaReparamAdapter(h_q_phys=NUM_HEADS, h_kv=1, head_dim=HEAD_DIM, delta=vha_delta)
         print(f"[stage1] Resumed AvBridge from {args.resume}")
     else:
-        bridge = AvBridgeModule(num_queries=NUM_QUERIES)
+        bridge = AvBridgeModule(num_queries=NUM_QUERIES, use_vha=use_vha, vha_delta=vha_delta)
 
     # Trainable Stage 1 parameters (resampler + aligner + anomaly probe)
     s1_params = [
@@ -658,6 +720,8 @@ def cmd_stage1(args: argparse.Namespace) -> None:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(s1_params, 2.0)
             opt.step()
+            if bridge.vha is not None:
+                bridge.vha.clip_postmix_spectrum_()
             tot_loss += float(loss.item())
             n_batches += 1
 
@@ -693,6 +757,7 @@ def load_oracle_or_student_caches(paths: list[Path]) -> dict[str, torch.Tensor]:
 
 
 def cmd_stage2(args: argparse.Namespace) -> None:
+    verify_seed_allowed(args.seed)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     manifests = [Path(m) for m in args.manifests]
@@ -705,6 +770,13 @@ def cmd_stage2(args: argparse.Namespace) -> None:
     oracle_cache = load_oracle_or_student_caches([Path(p) for p in args.oracle_caches])
 
     bridge = AvBridgeModule.from_safetensors(Path(args.stage1_ckpt))
+    if getattr(args, "use_vha", False):
+        bridge.vha = VhaReparamAdapter(
+            h_q_phys=NUM_HEADS,
+            h_kv=1,
+            head_dim=HEAD_DIM,
+            delta=float(getattr(args, "vha_delta", 0.15)),
+        )
     rms_mean = float(oracle_cache["token_embd_rms_mean"].float().mean().item())
     norm_mean = float(oracle_cache["token_embd_norm_mean"].float().mean().item())
     if not args.resume_proj:
@@ -785,6 +857,8 @@ def cmd_stage2(args: argparse.Namespace) -> None:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(bridge.parameters(), 2.0)
             opt.step()
+            if bridge.vha is not None:
+                bridge.vha.clip_postmix_spectrum_()
             tot += float(loss.item())
             nb_steps += 1
 
@@ -906,7 +980,7 @@ def verify_bridge_rust_parity(
 
 
 class JevAvHead(nn.Module):
-    def __init__(self, init_path: Path) -> None:
+    def __init__(self, init_path: Path, use_vha: bool = False, vha_delta: float = 0.15) -> None:
         super().__init__()
         with safe_open(str(init_path), framework="pt", device="cpu") as f:
             qw = f.get_tensor("q.weight").float()
@@ -919,6 +993,7 @@ class JevAvHead(nn.Module):
         self.k_weight = nn.Parameter(kw.clone())
         self.k_bias = nn.Parameter(kb.clone())
         self.scale = sc
+        self.vha: Jev8x32VhaAdapter | None = Jev8x32VhaAdapter(delta=vha_delta) if use_vha else None
 
         self.register_buffer("init_qw", qw.clone())
         self.register_buffer("init_qb", qb.clone())
@@ -927,21 +1002,43 @@ class JevAvHead(nn.Module):
 
     def forward_logits(self, h_q: torch.Tensor, e_i: torch.Tensor, scale: float | None = None) -> torch.Tensor:
         q = F.linear(h_q, self.q_weight, self.q_bias)  # [256] or [B, 256]
+        if self.vha is not None:
+            q = self.vha(q)
         k = F.linear(e_i, self.k_weight, self.k_bias)  # [M, 256] or [B, M, 256]
         sc = self.scale if scale is None else scale
         if q.dim() == 1:
             return torch.matmul(k, q) * sc
         return torch.einsum("bmd,bd->bm", k, q) * sc
 
+    @torch.no_grad()
+    def absorb_vha_inplace(self) -> "JevAvHead":
+        """Folds offline 8x32 Kronecker VHA factors into `(q_weight, q_bias)` in F64 with zero overhead."""
+        if self.vha is None:
+            return self
+        w_abs, b_abs = self.vha.absorb(self.q_weight.data, self.q_bias.data)
+        self.q_weight.data.copy_(w_abs)
+        if b_abs is not None:
+            self.q_bias.data.copy_(b_abs)
+        self.vha = None
+        return self
+
     def export_dict(self) -> dict[str, torch.Tensor]:
-        return assert_clean_tensors(
-            {
-                "q.weight": self.q_weight.data.float(),
-                "q.bias": self.q_bias.data.float(),
-                "k.weight": self.k_weight.data.float(),
-                "k.bias": self.k_bias.data.float(),
-                "scale": torch.tensor([self.scale], dtype=torch.float32),
-            }
+        qw = self.q_weight.data.float()
+        qb = self.q_bias.data.float()
+        if self.vha is not None:
+            qw, qb_opt = self.vha.absorb(qw, qb)
+            if qb_opt is not None:
+                qb = qb_opt
+        return assert_no_fp16_tensors(
+            assert_clean_tensors(
+                {
+                    "q.weight": qw,
+                    "q.bias": qb,
+                    "k.weight": self.k_weight.data.float(),
+                    "k.bias": self.k_bias.data.float(),
+                    "scale": torch.tensor([self.scale], dtype=torch.float32),
+                }
+            )
         )
 
 
@@ -986,6 +1083,7 @@ def collate_option_batch(
 
 
 def cmd_stage3(args: argparse.Namespace) -> None:
+    verify_seed_allowed(args.seed)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     manifests = [Path(m) for m in args.manifests]
@@ -997,7 +1095,11 @@ def cmd_stage3(args: argparse.Namespace) -> None:
     oracle = load_oracle_or_student_caches([Path(p) for p in args.oracle_caches])
 
     init_path = Path(args.init_head) if args.init_head else Path(args.zoro_dir) / "jev_head.safetensors"
-    head = JevAvHead(init_path)
+    head = JevAvHead(
+        init_path,
+        use_vha=bool(getattr(args, "use_vha", False)),
+        vha_delta=float(getattr(args, "vha_delta", 0.15)),
+    )
 
     train_rows = [r for r in rows if r["split"] == "train" and f"{r['id']}.h_q" in student]
     val_rows = [r for r in rows if r["split"] == "val" and f"{r['id']}.h_q" in student]
@@ -1098,6 +1200,8 @@ def cmd_stage3(args: argparse.Namespace) -> None:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(head.parameters(), 2.0)
             opt.step()
+            if head.vha is not None:
+                head.vha.clip_postmix_spectrum_()
             tot_loss += float(loss.item())
             nb += 1
 
@@ -1295,6 +1399,9 @@ def main() -> None:
     s1.add_argument("--batch-size", type=int, default=32)
     s1.add_argument("--lr", type=float, default=4e-4)
     s1.add_argument("--seed", type=int, default=42)
+    s1.add_argument("--use-vha", action="store_true")
+    s1.add_argument("--vha-delta", type=float, default=0.15)
+    s1.add_argument("--ipo-phase", type=int, default=0)
     s1.add_argument("--out", required=True)
 
     s2 = sub.add_parser("stage2")
@@ -1308,6 +1415,9 @@ def main() -> None:
     s2.add_argument("--batch-size", type=int, default=32)
     s2.add_argument("--lr", type=float, default=4e-4)
     s2.add_argument("--seed", type=int, default=42)
+    s2.add_argument("--use-vha", action="store_true")
+    s2.add_argument("--vha-delta", type=float, default=0.15)
+    s2.add_argument("--ipo-phase", type=int, default=0)
     s2.add_argument("--out", required=True)
     s2.add_argument("--verify-wav", default="")
     s2.add_argument("--verify-sr", type=int, default=100_000)
@@ -1326,6 +1436,9 @@ def main() -> None:
     s3.add_argument("--batch-size", type=int, default=32)
     s3.add_argument("--lr", type=float, default=3e-4)
     s3.add_argument("--seed", type=int, default=42)
+    s3.add_argument("--use-vha", action="store_true")
+    s3.add_argument("--vha-delta", type=float, default=0.15)
+    s3.add_argument("--ipo-phase", type=int, default=0)
     s3.add_argument("--out", required=True)
 
     ev = sub.add_parser("eval")

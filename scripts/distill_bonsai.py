@@ -37,6 +37,19 @@ import safetensors.torch as st
 import torch
 import torch.nn.functional as F
 
+try:
+    from vha_flashmask import (
+        Jev8x32VhaAdapter,
+        assert_no_fp16_tensors,
+        q8_0_oscillation_damping_loss,
+    )
+except ImportError:  # pragma: no cover - package import fallback
+    from scripts.vha_flashmask import (
+        Jev8x32VhaAdapter,
+        assert_no_fp16_tensors,
+        q8_0_oscillation_damping_loss,
+    )
+
 BLOCK_ELEMS = 128
 BLOCK_BYTES = 34
 INV_SQRT_128 = 1.0 / math.sqrt(128.0)
@@ -603,6 +616,7 @@ def train_one_highway(
     jev_params: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]] = None,
     teacher_top1_prob: Optional[torch.Tensor] = None,
     pred_weights: Optional[torch.Tensor] = None,
+    q8_damp_lambda: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, float]]:
     d = x_stu.shape[1]
     w_norm = weights / (weights.mean() + 1e-8)
@@ -637,6 +651,8 @@ def train_one_highway(
             ).item() * (kl_t * kl_t))
 
     for step in range(steps):
+        prev_down = down.detach().clone() if q8_damp_lambda > 0.0 else None
+        prev_up = up.detach().clone() if q8_damp_lambda > 0.0 else None
         opt.zero_grad()
         if n_rows > batch_rows and not is_final:
             idx = torch.randperm(n_rows)[:batch_rows]
@@ -695,6 +711,12 @@ def train_one_highway(
                 valid_f = ptr_mask.to(torch.float32)
                 loss_jev_mse = (((stu_lg - ptr_tea_logits) * valid_f).pow(2).sum() / valid_f.sum().clamp_min(1.0))
                 loss = loss + 0.8 * loss_jev_kl + 0.25 * loss_jev_mse
+
+        if q8_damp_lambda > 0.0:
+            loss = loss + float(q8_damp_lambda) * (
+                q8_0_oscillation_damping_loss(down, prev_down)
+                + q8_0_oscillation_damping_loss(up, prev_up)
+            )
 
         loss.backward()
         torch.nn.utils.clip_grad_norm_([down, up], 1.0)
@@ -765,6 +787,7 @@ def stage2_highways(
     extra_flags: List[str],
     cwd: Path,
     balanced_langs: bool = False,
+    q8_damp_lambda: float = 0.0,
 ) -> Dict[str, object]:
     t0 = time.time()
     tea = st.load_file(str(teacher_st))
@@ -864,6 +887,7 @@ def stage2_highways(
             jev_params=jev_params if is_final else None,
             teacher_top1_prob=teacher_top1_prob if is_final else None,
             pred_weights=pred_weights if is_final else None,
+            q8_damp_lambda=q8_damp_lambda,
         )
         sc[dk] = d_new
         sc[uk] = u_new
@@ -881,6 +905,8 @@ def stage3_qad_jev_head(
     out_path: Path,
     steps: int = 400,
     lr: float = 2e-4,
+    use_vha: bool = False,
+    q8_damp_lambda: float = 0.0,
 ) -> Dict[str, float]:
     """Joint Q8+Bonsai QAD fine-tuning of JevHead preserving both q8 and bonsai 46/46 gate decisions."""
     q8 = st.load_file(str(q8_ptr_st))
@@ -905,15 +931,21 @@ def stage3_qad_jev_head(
     bq = torch.nn.Parameter(bq0.clone())
     wk = torch.nn.Parameter(wk0.clone())
     bk = torch.nn.Parameter(bk0.clone())
-    opt = torch.optim.AdamW([wq, bq, wk, bk], lr=lr, weight_decay=1e-4)
+    vha = Jev8x32VhaAdapter() if use_vha else None
+    opt_params = [wq, bq, wk, bk] + (list(vha.parameters()) if vha is not None else [])
+    opt = torch.optim.AdamW(opt_params, lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.05)
 
     def eval_logits(q_in: torch.Tensor, o_in: torch.Tensor) -> torch.Tensor:
         qp = q_in @ wq.t() + bq
+        if vha is not None:
+            qp = vha(qp)
         kp = o_in @ wk.t() + bk
         return torch.einsum("pd,pod->po", qp, kp) * scale
 
     for _ in range(steps):
+        prev_wq = wq.detach().clone() if q8_damp_lambda > 0.0 else None
+        prev_wk = wk.detach().clone() if q8_damp_lambda > 0.0 else None
         opt.zero_grad()
         lg_bo = eval_logits(q_bo, o_bo).masked_fill(~mask, -1e4)
         lg_q8 = eval_logits(q_q8, o_q8).masked_fill(~mask, -1e4)
@@ -923,9 +955,16 @@ def stage3_qad_jev_head(
         mse_q8 = (((eval_logits(q_q8, o_q8) - tea_logits) * mask.float()).pow(2).sum() / mask.float().sum())
         reg = 1e-3 * (F.mse_loss(wq, wq0) + F.mse_loss(wk, wk0))
         loss = kl_bo + 0.6 * kl_q8 + 0.1 * mse_bo + 0.05 * mse_q8 + reg
+        if q8_damp_lambda > 0.0:
+            loss = loss + float(q8_damp_lambda) * (
+                q8_0_oscillation_damping_loss(wq, prev_wq)
+                + q8_0_oscillation_damping_loss(wk, prev_wk)
+            )
         loss.backward()
-        torch.nn.utils.clip_grad_norm_([wq, bq, wk, bk], 1.0)
+        torch.nn.utils.clip_grad_norm_(opt_params, 1.0)
         opt.step()
+        if vha is not None:
+            vha.clip_postmix_spectrum_()
         sched.step()
 
     with torch.no_grad():
@@ -940,14 +979,22 @@ def stage3_qad_jev_head(
         q8_max_dp = float((p_q8 - tea_probs).abs().max().item())
         total = int(tea_arg.numel())
 
+    wq_out, bq_out = wq.detach(), bq.detach()
+    if vha is not None:
+        wq_out, bq_abs = vha.absorb(wq_out, bq_out)
+        if bq_abs is not None:
+            bq_out = bq_abs
+
     atomic_save_safetensors(
         out_path,
-        {
-            "q.weight": wq.detach(),
-            "q.bias": bq.detach(),
-            "k.weight": wk.detach(),
-            "k.bias": bk.detach(),
-        },
+        assert_no_fp16_tensors(
+            {
+                "q.weight": wq_out,
+                "q.bias": bq_out,
+                "k.weight": wk.detach(),
+                "k.bias": bk.detach(),
+            }
+        ),
     )
     res = {
         "prompts": total,
@@ -981,6 +1028,9 @@ def main() -> None:
     p.add_argument("--balanced-langs", action="store_true")
     p.add_argument("--max-prompts", type=int, default=0)
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--use-vha", action="store_true")
+    p.add_argument("--q8-damp-lambda", type=float, default=0.0)
+    p.add_argument("--ipo-phase", type=int, default=0)
     args = p.parse_args()
 
     cfg = MODEL_DEFAULTS[args.model]
@@ -1055,6 +1105,7 @@ def main() -> None:
                 extra_flags=extra_flags,
                 cwd=cwd,
                 balanced_langs=args.balanced_langs,
+                q8_damp_lambda=args.q8_damp_lambda,
             )
 
         if "3" in args.stages and args.model == "zoro-1":
@@ -1069,7 +1120,14 @@ def main() -> None:
                 if not bak.exists():
                     shutil.copy2(model_dir / "jev_head.safetensors", bak)
                 qad_out = work_dir / "jev_head.qad.safetensors"
-                report["stage3_jev"] = stage3_qad_jev_head(model_dir, q8_ptr, bo_ptr, qad_out)
+                report["stage3_jev"] = stage3_qad_jev_head(
+                    model_dir,
+                    q8_ptr,
+                    bo_ptr,
+                    qad_out,
+                    use_vha=args.use_vha,
+                    q8_damp_lambda=args.q8_damp_lambda,
+                )
                 if (
                     report["stage3_jev"]["bonsai_top1_same"] == report["stage3_jev"]["prompts"]
                     and report["stage3_jev"]["q8_top1_same"] == report["stage3_jev"]["prompts"]
