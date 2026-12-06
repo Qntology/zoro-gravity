@@ -45,6 +45,11 @@ from audit_zoro_raon_ko import (
     token_str_to_bytes,
 )
 
+try:
+    from vha_flashmask import DEFAULT_DEV_SEED, verify_seed_allowed
+except ImportError:  # pragma: no cover - package import fallback
+    from scripts.vha_flashmask import DEFAULT_DEV_SEED, verify_seed_allowed
+
 
 def load_hf_tensors(bf16_dir: Path, prefixes: tuple[str, ...]) -> dict[str, torch.Tensor]:
     idx_path = bf16_dir / "model.safetensors.index.json"
@@ -852,8 +857,10 @@ def sparse_vocab_loss_chunk(
     tau_rho_js: float,
     mu_fkl: float,
     block_ap_weights: torch.Tensor,
+    style_loss_mode: str = "skew_kl",
+    skew_alpha: float = 0.1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Computes exact active-vocab logsumexp + sparse anchor KL + DrOPD style KL + masked teacher SFT on a chunk."""
+    """Computes exact active-vocab logsumexp + sparse anchor KL + DistiLLM-2 Skew-KL / DrOPD + unaveraged SFT sum."""
     logits = F.linear(h_chunk, embed_w)  # [N, V]
     lse = torch.logsumexp(logits, dim=-1, keepdim=True)  # [N, 1]
     log_p = logits - lse
@@ -868,13 +875,13 @@ def sparse_vocab_loss_chunk(
     )
     loss_anchor = (lam_anchor * kl_anchor.clamp(min=0.0)).mean()
 
-    # 1b. Masked teacher colloquial SFT NLL (only on clean text tokens of teacher_colloquial chat sequences)
-    loss_sft = logits.new_zeros(())
+    # 1b. Masked teacher colloquial SFT NLL SUM (caller normalizes globally by seq["sft_mask"].sum())
+    loss_sft_sum = logits.new_zeros(())
     if sft_mask.any():
         sft_idx = torch.nonzero(sft_mask, as_tuple=False).squeeze(-1)
-        loss_sft = (-log_p[sft_idx].gather(1, tgt_ids[sft_idx].unsqueeze(1)).squeeze(1)).mean()
+        loss_sft_sum = (-log_p[sft_idx].gather(1, tgt_ids[sft_idx].unsqueeze(1)).squeeze(1)).sum()
 
-    # 2. Style KL over mapped union candidates + residual bucket (only where `has_style`)
+    # 2. Style divergence over mapped union candidates + residual bucket (only where `has_style`)
     loss_style = logits.new_zeros(())
     jsd_out = None
     if has_style.any():
@@ -884,36 +891,122 @@ def sparse_vocab_loss_chunk(
         s_pr = style_probs[idx]
         # Mask unused padding slots
         n_pos = style_n[idx].unsqueeze(1)
-        mask_k = torch.arange(s_cids_w := style_cids.shape[1], device=logits.device).unsqueeze(0) < n_pos
+        mask_k = torch.arange(style_cids.shape[1], device=logits.device).unsqueeze(0) < n_pos
         s_pt_m = torch.where(mask_k, s_pt, torch.zeros_like(s_pt))
         s_pt_res = (1.0 - s_pt_m.sum(dim=-1)).clamp(min=1e-7)
         s_pr_res = style_res_p[idx].clamp(min=1e-7)
 
-        # RKL = KL(P_theta || P_proxy)
-        rkl_vec = (s_pt_m * (torch.log(s_pt_m.clamp(min=1e-7)) - torch.log(s_pr.clamp(min=1e-7)))).sum(dim=-1)
-        rkl_vec = rkl_vec + s_pt_res * (torch.log(s_pt_res) - torch.log(s_pr_res))
-
-        # FKL = KL(P_proxy || P_theta)
-        fkl_vec = torch.where(
-            mask_k & (s_pr > 0),
-            s_pr * (torch.log(s_pr.clamp(min=1e-7)) - s_lp),
-            torch.zeros_like(s_pr),
-        ).sum(dim=-1) + s_pr_res * (torch.log(s_pr_res) - torch.log(s_pt_res))
-
-        # JSD routing
+        # JSD metric tracked for diagnostics and optional smooth routing
         m_k = 0.5 * (s_pt_m + s_pr)
         m_r = 0.5 * (s_pt_res + s_pr_res)
-        kl_pm = torch.where(mask_k & (s_pt_m > 0), s_pt_m * (torch.log(s_pt_m.clamp(min=1e-7)) - torch.log(m_k.clamp(min=1e-7))), torch.zeros_like(s_pt_m)).sum(dim=-1) + s_pt_res * (torch.log(s_pt_res) - torch.log(m_r))
-        kl_qm = torch.where(mask_k & (s_pr > 0), s_pr * (torch.log(s_pr.clamp(min=1e-7)) - torch.log(m_k.clamp(min=1e-7))), torch.zeros_like(s_pr)).sum(dim=-1) + s_pr_res * (torch.log(s_pr_res) - torch.log(m_r))
+        kl_pm = torch.where(
+            mask_k & (s_pt_m > 0),
+            s_pt_m * (torch.log(s_pt_m.clamp(min=1e-7)) - torch.log(m_k.clamp(min=1e-7))),
+            torch.zeros_like(s_pt_m),
+        ).sum(dim=-1) + s_pt_res * (torch.log(s_pt_res) - torch.log(m_r))
+        kl_qm = torch.where(
+            mask_k & (s_pr > 0),
+            s_pr * (torch.log(s_pr.clamp(min=1e-7)) - torch.log(m_k.clamp(min=1e-7))),
+            torch.zeros_like(s_pr),
+        ).sum(dim=-1) + s_pr_res * (torch.log(s_pr_res) - torch.log(m_r))
         jsd = 0.5 * (kl_pm + kl_qm)
-        route = (jsd >= tau_rho_js).float()
+
+        if style_loss_mode == "skew_kl":
+            # DistiLLM-2 continuous Skew-KL (smooth support, zero gradient discontinuity)
+            a_s = float(max(1e-4, min(1.0 - 1e-4, skew_alpha)))
+            mix_f = (a_s * s_pr + (1.0 - a_s) * s_pt_m).clamp(min=1e-7)
+            mix_f_res = (a_s * s_pr_res + (1.0 - a_s) * s_pt_res).clamp(min=1e-7)
+            skew_fkl = torch.where(
+                mask_k & (s_pr > 0),
+                s_pr * (torch.log(s_pr.clamp(min=1e-7)) - torch.log(mix_f)),
+                torch.zeros_like(s_pr),
+            ).sum(dim=-1) + s_pr_res * (torch.log(s_pr_res) - torch.log(mix_f_res))
+
+            mix_r = ((1.0 - a_s) * s_pr + a_s * s_pt_m).clamp(min=1e-7)
+            mix_r_res = ((1.0 - a_s) * s_pr_res + a_s * s_pt_res).clamp(min=1e-7)
+            skew_rkl = torch.where(
+                mask_k & (s_pt_m > 0),
+                s_pt_m * (torch.log(s_pt_m.clamp(min=1e-7)) - torch.log(mix_r)),
+                torch.zeros_like(s_pt_m),
+            ).sum(dim=-1) + s_pt_res * (torch.log(s_pt_res) - torch.log(mix_r_res))
+            per_tok = (0.5 * (skew_fkl + skew_rkl)).clamp(min=0.0)
+        else:
+            rkl_vec = (s_pt_m * (torch.log(s_pt_m.clamp(min=1e-7)) - torch.log(s_pr.clamp(min=1e-7)))).sum(dim=-1)
+            rkl_vec = rkl_vec + s_pt_res * (torch.log(s_pt_res) - torch.log(s_pr_res))
+            fkl_vec = torch.where(
+                mask_k & (s_pr > 0),
+                s_pr * (torch.log(s_pr.clamp(min=1e-7)) - s_lp),
+                torch.zeros_like(s_pr),
+            ).sum(dim=-1) + s_pr_res * (torch.log(s_pr_res) - torch.log(s_pt_res))
+            route = torch.sigmoid((jsd - tau_rho_js) / 0.02)
+            per_tok = (rkl_vec + route * mu_fkl * fkl_vec).clamp(min=0.0)
 
         w = beta_c[idx] * g_gate[idx] * block_ap_weights[idx]
-        per_tok = (rkl_vec + route * mu_fkl * fkl_vec).clamp(min=0.0)
         loss_style = (w * per_tok).sum() / g_gate.numel()
         jsd_out = jsd.detach()
 
-    return loss_style, loss_anchor, loss_sft, jsd_out
+    return loss_style, loss_anchor, loss_sft_sum, jsd_out
+
+
+@torch.no_grad()
+def compute_exact_anchor_divergence_chunked(
+    h_ans: torch.Tensor,
+    embed_w: torch.Tensor,
+    z0_ids: torch.Tensor,
+    z0_probs: torch.Tensor,
+    z0_res_p: torch.Tensor,
+    t_chunk: int = 32,
+) -> torch.Tensor:
+    """Computes exact full-active-vocab anchor KL `KL(P_{Zoro-0} || P_theta)` + residual bucket (`<= 32 MiB`)."""
+    g_len = h_ans.shape[0]
+    a_div = torch.zeros(g_len, dtype=torch.float32, device=h_ans.device)
+    for s in range(0, g_len, t_chunk):
+        e = min(g_len, s + t_chunk)
+        logits = F.linear(h_ans[s:e], embed_w)
+        lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+        log_p = logits - lse
+        p_all = torch.exp(log_p)
+        zp = z0_probs[s:e]
+        zi = z0_ids[s:e]
+        zrp = z0_res_p[s:e].clamp(min=1e-7)
+        a_lp = log_p.gather(1, zi)
+        a_p = p_all.gather(1, zi)
+        a_p_res = (1.0 - a_p.sum(dim=-1)).clamp(min=1e-7)
+        kl = (zp * (torch.log(zp.clamp(min=1e-7)) - a_lp)).sum(dim=-1) + zrp * (
+            torch.log(zrp) - torch.log(a_p_res)
+        )
+        a_div[s:e] = kl.clamp(min=0.0)
+    return a_div
+
+
+def compute_dpal_renyi_speculative_loss(
+    c_probs: torch.Tensor,
+    c_res: torch.Tensor,
+    d_lp: torch.Tensor,
+    d_p: torch.Tensor,
+    d_res: torch.Tensor,
+    rho: float = 0.3,
+    mode: str = "dpal_renyi",
+) -> torch.Tensor:
+    """D-PAL prefix-survival weighted Rényi-1/2 (or FKL) loss for causal speculative drafting (`[K, V_top]`)."""
+    k_len = c_probs.shape[0]
+    if k_len == 0:
+        return d_p.new_zeros(())
+    if mode == "fkl":
+        per_pos = (c_probs * (torch.log(c_probs.clamp(min=1e-7)) - d_lp)).sum(dim=-1) + c_res * (
+            torch.log(c_res.clamp(min=1e-7)) - torch.log(d_res.clamp(min=1e-7))
+        )
+        return per_pos.clamp(min=0.0).mean()
+
+    bc = torch.sqrt((c_probs * d_p).clamp(min=0.0)).sum(dim=-1) + torch.sqrt((c_res * d_res).clamp(min=0.0))
+    renyi_half = (-2.0 * torch.log(bc.clamp(min=1e-7, max=1.0))).clamp(min=0.0)
+    with torch.no_grad():
+        overlap = (torch.minimum(c_probs, d_p).sum(dim=-1) + torch.minimum(c_res, d_res)).clamp(0.0, 1.0)
+        s = float(rho) + (1.0 - float(rho)) * overlap
+        cum_s = torch.cumprod(s, dim=0)
+        w = torch.flip(torch.cumsum(torch.flip(cum_s, dims=[0]), dim=0), dims=[0])
+        w = w / w.sum().clamp(min=1e-8)
+    return (w * renyi_half).sum()
 
 
 def compute_sequence_losses_and_backward(
@@ -929,6 +1022,10 @@ def compute_sequence_losses_and_backward(
     mu_fkl: float,
     grad_accum: int,
     jsd_history: deque[float],
+    style_loss_mode: str = "skew_kl",
+    skew_alpha: float = 0.1,
+    draft_loss_mode: str = "dpal_renyi",
+    dpal_rho: float = 0.3,
 ) -> dict[str, float]:
     k = seq["id"]
     p_len = seq["p_len"]
@@ -947,7 +1044,7 @@ def compute_sequence_losses_and_backward(
     del x_in
     h_ans = final_hidden[p_len - 1 : p_len - 1 + g_len]  # [G, hidden]
 
-    # Rolling top-20% JSD threshold & lightweight sparse AP-OPD 64-tok z-gate pullback (zero extra full-vocab GEMM)
+    # Rolling top-20% JSD threshold & exact active-vocab LSE AP-OPD 64-tok z-gate pullback
     tau_rho_js = (
         float(torch.quantile(torch.tensor(list(jsd_history), dtype=torch.float32), 0.80))
         if len(jsd_history) >= 5
@@ -955,24 +1052,27 @@ def compute_sequence_losses_and_backward(
     )
     block_ap = torch.ones(g_len, dtype=torch.float32)
     if g_len >= 128 and seq["has_style"].any():
-        with torch.no_grad():
-            h_det = h_ans.detach()
-            z0_w = F.embedding(seq["z0_ids"], model.embed_w)  # [G, 32, hidden]
-            z0_scores = torch.bmm(h_det.unsqueeze(1), z0_w.transpose(1, 2)).squeeze(1)  # [G, 32]
-            z0_approx_lse = torch.logsumexp(z0_scores, dim=-1, keepdim=True)
-            a_div = (seq["z0_probs"] * (torch.log(seq["z0_probs"].clamp(min=1e-7)) - (z0_scores - z0_approx_lse))).sum(dim=-1).clamp(min=0.0)
-            blk_means = [float(a_div[bs : bs + 64].mean()) for bs in range(0, g_len, 64)]
-            if len(blk_means) >= 2:
-                m_avg = sum(blk_means) / len(blk_means)
-                m_std = math.sqrt(sum((x - m_avg) ** 2 for x in blk_means) / len(blk_means))
-                for bi in range(len(blk_means) - 1):
-                    if blk_means[bi] - m_avg > 2.0 * max(m_std, 1e-4) and blk_means[bi + 1] > 1e-4:
-                        scale_pb = max(0.25, min(1.0, blk_means[bi] / blk_means[bi + 1]))
-                        block_ap[bi * 64 : min(g_len, (bi + 1) * 64)] = scale_pb
+        a_div = compute_exact_anchor_divergence_chunked(
+            h_ans.detach(),
+            model.embed_w,
+            seq["z0_ids"],
+            seq["z0_probs"],
+            seq["z0_res_p"],
+            t_chunk=32,
+        )
+        blk_means = [float(a_div[bs : bs + 64].mean()) for bs in range(0, g_len, 64)]
+        if len(blk_means) >= 2:
+            m_avg = sum(blk_means) / len(blk_means)
+            m_std = math.sqrt(sum((x - m_avg) ** 2 for x in blk_means) / len(blk_means))
+            for bi in range(len(blk_means) - 1):
+                if blk_means[bi] - m_avg > 2.0 * max(m_std, 1e-4) and blk_means[bi + 1] > 1e-4:
+                    scale_pb = max(0.25, min(1.0, blk_means[bi] / blk_means[bi + 1]))
+                    block_ap[bi * 64 : min(g_len, (bi + 1) * 64)] = scale_pb
 
-    # Exact tiled logits projection via leaf backward (2 full-vocab GEMMs total vs 5 with checkpointing, <=32 MiB)
+    # Exact tiled logits projection via leaf backward with global SFT token denominator (<=32 MiB)
     t_chunk = 32
     grad_h = torch.zeros_like(h_ans.detach())
+    sft_total = float(seq["sft_mask"].sum().clamp_min(1).item())
     total_style = 0.0
     total_anchor = 0.0
     total_sft = 0.0
@@ -982,7 +1082,7 @@ def compute_sequence_losses_and_backward(
         e = min(g_len, s + t_chunk)
         frac = float(e - s) / float(g_len)
         hc = h_ans[s:e].detach().requires_grad_(True)
-        l_s, l_a, l_sft, jsd_c = sparse_vocab_loss_chunk(
+        l_s, l_a, l_sft_sum, jsd_c = sparse_vocab_loss_chunk(
             hc,
             model.embed_w,
             seq["z0_ids"][s:e],
@@ -1001,26 +1101,26 @@ def compute_sequence_losses_and_backward(
             tau_rho_js,
             mu_fkl,
             block_ap[s:e],
+            style_loss_mode=style_loss_mode,
+            skew_alpha=skew_alpha,
         )
-        chunk_loss = (alpha_style * l_s + alpha_anchor * l_a + lam_sft_teacher * l_sft) * frac
+        chunk_loss = (alpha_style * l_s + alpha_anchor * l_a) * frac + (lam_sft_teacher / sft_total) * l_sft_sum
         if chunk_loss.requires_grad:
             chunk_loss.backward()
             if hc.grad is not None:
                 grad_h[s:e] = hc.grad
         total_style += frac * float(l_s.detach())
         total_anchor += frac * float(l_a.detach())
-        total_sft += frac * float(l_sft.detach())
+        total_sft += float(l_sft_sum.detach()) / sft_total
         if jsd_c is not None and jsd_c.numel() > 0:
             jsd_collected.append(jsd_c)
 
     if jsd_collected:
         jsd_history.extend(torch.cat(jsd_collected).tolist())
 
-    # Phase 3 causal-mask self-distillation (`--stage joint`)
+    # Phase 3 causal-mask self-distillation (`--stage joint`, AttnMode::Causal matching Writer::read)
     loss_noisy = h_ans.new_zeros(())
     if stage == "joint" and seq["persona"] != "report" and save_bs and mask_k > 0:
-        weights_m = torch.tensor([gamma_decay ** m for m in range(mask_k)], dtype=torch.float32)
-        weights_m = weights_m / weights_m.sum()
         step_size = 1 + mask_k
         for bi, tb in enumerate(save_bs):
             probe_x = mask_x_in[bi * step_size : (bi + 1) * step_size]  # [1+K, 2560]
@@ -1040,10 +1140,18 @@ def compute_sequence_losses_and_backward(
             dt_lp = d_lp.gather(1, c_ids)
             dt_p = d_p.gather(1, c_ids)
             d_res = (1.0 - dt_p.sum(dim=-1)).clamp(min=1e-7)
-            fkl_m = (c_probs * (torch.log(c_probs.clamp(min=1e-7)) - dt_lp)).sum(dim=-1) + c_res * (
-                torch.log(c_res.clamp(min=1e-7)) - torch.log(d_res)
-            )
-            loss_noisy = loss_noisy + (weights_m * fkl_m.clamp(min=0.0)).sum() / float(len(save_bs))
+            if draft_loss_mode == "dpal_renyi":
+                loss_probe = compute_dpal_renyi_speculative_loss(
+                    c_probs, c_res, dt_lp, dt_p, d_res, rho=dpal_rho, mode="dpal_renyi"
+                )
+            else:
+                weights_m = torch.tensor([gamma_decay ** m for m in range(mask_k)], dtype=torch.float32)
+                weights_m = weights_m / weights_m.sum()
+                fkl_m = (c_probs * (torch.log(c_probs.clamp(min=1e-7)) - dt_lp)).sum(dim=-1) + c_res * (
+                    torch.log(c_res.clamp(min=1e-7)) - torch.log(d_res)
+                )
+                loss_probe = (weights_m * fkl_m.clamp(min=0.0)).sum()
+            loss_noisy = loss_noisy + loss_probe / float(len(save_bs))
 
     inv_acc = 1.0 / float(grad_accum)
     noisy_val = float(loss_noisy.detach())
@@ -1158,9 +1266,15 @@ def main() -> None:
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--lora-alpha", type=float, default=64.0)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--release-seal", action="store_true")
+    ap.add_argument("--style-loss", choices=["skew_kl", "jsd_route"], default="skew_kl")
+    ap.add_argument("--skew-alpha", type=float, default=0.1)
+    ap.add_argument("--draft-loss", choices=["dpal_renyi", "fkl"], default="dpal_renyi")
+    ap.add_argument("--dpal-rho", type=float, default=0.3)
     ap.add_argument("--threads", type=int, default=8)
     args = ap.parse_args()
 
+    verify_seed_allowed(args.seed, args.release_seal)
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
@@ -1294,6 +1408,10 @@ def main() -> None:
                 args.mu_fkl,
                 args.grad_accum,
                 jsd_history,
+                style_loss_mode=args.style_loss,
+                skew_alpha=args.skew_alpha,
+                draft_loss_mode=args.draft_loss,
+                dpal_rho=args.dpal_rho,
             )
 
             # Track 4 Pointer feature norm/cosine anchor (`zoro-1`)
