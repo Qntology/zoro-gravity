@@ -14,7 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub mod attn;
 pub mod bonsai;
 pub mod image;
-pub use attn::{stream_attention_f32, stream_attention_f32_masked, CpuStreamAttnCfg};
+pub use attn::{
+    build_panel_bounds, classify_panel, normalize_key_intervals, stream_attention_colmask_f32,
+    stream_attention_f32, stream_attention_f32_masked, stream_attention_f32_windowed,
+    ColSparseMask4, CpuStreamAttnCfg, KeyPanelBounds, NormalizedKeyIntervals, TileMaskClass,
+    MASK_INF,
+};
 pub use image::{patchify_norm_chw_merge_u8_f32, patchify_norm_hwc_u8_f32};
 
 static FORCE_SCALAR: AtomicBool = AtomicBool::new(false);

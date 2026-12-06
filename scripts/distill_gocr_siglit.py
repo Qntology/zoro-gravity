@@ -24,6 +24,11 @@ import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFilter
 from safetensors.torch import load_file, save_file
 
+try:
+    from vha_flashmask import VhaReparamAdapter, assert_no_fp16_tensors
+except ImportError:  # pragma: no cover - package import fallback
+    from scripts.vha_flashmask import VhaReparamAdapter, assert_no_fp16_tensors
+
 ZONE_QUERIES = {
     "form": [
         "입력란 수기 기입 값",
@@ -370,7 +375,17 @@ def cmd_prepare_aug(args):
 
 
 class PySiglitHead(nn.Module):
-    def __init__(self, in_dim=1024, text_in_dim=1536, dim=384, num_heads=8, mlp_dim=768, use_pos_2d=True):
+    def __init__(
+        self,
+        in_dim=1024,
+        text_in_dim=1536,
+        dim=384,
+        num_heads=8,
+        mlp_dim=768,
+        use_pos_2d=True,
+        use_vha: bool = False,
+        vha_delta: float = 0.15,
+    ):
         super().__init__()
         self.in_dim = in_dim
         self.text_in_dim = text_in_dim
@@ -378,6 +393,11 @@ class PySiglitHead(nn.Module):
         self.num_heads = num_heads
         self.mlp_dim = mlp_dim
         self.use_pos_2d = use_pos_2d
+        self.vha = (
+            VhaReparamAdapter(h_q_phys=num_heads, h_kv=1, head_dim=dim // num_heads, delta=vha_delta)
+            if use_vha
+            else None
+        )
 
         self.vision_pos_proj = nn.Linear(4, in_dim)
         self.vision_pos_scale = nn.Parameter(torch.tensor([0.1], dtype=torch.float32))
@@ -438,15 +458,23 @@ class PySiglitHead(nn.Module):
         b_q, b_k, b_v = self.vision_map_in_proj_bias.chunk(3, dim=0)
 
         v_all = F.linear(h0, w_v, b_v)
-        vp = self.vision_map_out_proj(v_all)
+        v_heads = v_all.reshape(-1, nh, hd)
+        if self.vha is not None:
+            v_heads = self.vha.mix_heads(v_heads)
+        vp = self.vision_map_out_proj(v_heads.reshape(-1, d))
         patches = vp + self._map_mlp(self.vision_map_layernorm(vp))
 
-        q = F.linear(self.vision_map_probe.reshape(1, d), w_q, b_q).reshape(1, nh, hd).transpose(0, 1)
+        q_phys = F.linear(self.vision_map_probe.reshape(1, d), w_q, b_q).reshape(1, nh, hd)
+        if self.vha is not None:
+            q_phys = self.vha.expand_query_before_norm(q_phys)
+        q = q_phys.transpose(0, 1)
         k = F.linear(h0, w_k, b_k).reshape(-1, nh, hd).transpose(0, 1)
         v = v_all.reshape(-1, nh, hd).transpose(0, 1)
         attn = F.softmax((q @ k.transpose(-2, -1)) / math.sqrt(hd), dim=-1) @ v
-        attn = attn.transpose(0, 1).reshape(1, d)
-        vg = self.vision_map_out_proj(attn)
+        attn_heads = attn.transpose(0, 1)
+        if self.vha is not None:
+            attn_heads = self.vha.mix_heads(attn_heads)
+        vg = self.vision_map_out_proj(attn_heads.reshape(1, d))
         pooled = (vg + self._map_mlp(self.vision_map_layernorm(vg))).squeeze(0)
 
         ctx = torch.tanh(self.vision_ctx_proj(pooled)) * self.vision_ctx_gate
@@ -502,13 +530,50 @@ class PySiglitHead(nn.Module):
             ("logit_bias", self.logit_bias),
         ]
 
-    def export_state(self):
+    @torch.no_grad()
+    def absorb_vha_inplace(self) -> "PySiglitHead":
+        """Folds offline VHA Premix/Postmix factors into `vision_map_in_proj` (Q) & `vision_map_out_proj` in F64."""
+        if self.vha is None:
+            return self
+        d = self.dim
+        w_q, _, _ = self.vision_map_in_proj_weight.data.chunk(3, dim=0)
+        b_q, _, _ = self.vision_map_in_proj_bias.data.chunk(3, dim=0)
+        w_q_abs, b_q_abs = self.vha.merge_q_weight_out_in(w_q, b_q)
+        self.vision_map_in_proj_weight.data[:d].copy_(w_q_abs)
+        if b_q_abs is not None:
+            self.vision_map_in_proj_bias.data[:d].copy_(b_q_abs)
+        self.vision_map_out_proj.weight.data.copy_(
+            self.vha.absorb_o_weight_out_in(self.vision_map_out_proj.weight.data)
+        )
+        self.vha = None
+        return self
+
+    def export_state(self, linear_dtype: torch.dtype = torch.bfloat16):
+        if linear_dtype == torch.float16:
+            raise ValueError("linear_dtype cannot be float16")
+        absorbed = {}
+        if self.vha is not None:
+            with torch.no_grad():
+                d = self.dim
+                w_in = self.vision_map_in_proj_weight.data.clone()
+                b_in = self.vision_map_in_proj_bias.data.clone()
+                w_q, _, _ = w_in.chunk(3, dim=0)
+                b_q, _, _ = b_in.chunk(3, dim=0)
+                w_q_abs, b_q_abs = self.vha.merge_q_weight_out_in(w_q, b_q)
+                w_in[:d].copy_(w_q_abs)
+                if b_q_abs is not None:
+                    b_in[:d].copy_(b_q_abs)
+                absorbed["vision.map.in_proj_weight"] = w_in
+                absorbed["vision.map.in_proj_bias"] = b_in
+                absorbed["vision.map.out_proj.weight"] = self.vha.absorb_o_weight_out_in(
+                    self.vision_map_out_proj.weight.data
+                )
         state = {}
         for name, param in self._export_params():
-            t = param.detach().cpu()
-            t = t.half() if t.ndim >= 2 else t.float()
+            t = absorbed.get(name, param).detach().cpu()
+            t = t.to(linear_dtype) if t.ndim >= 2 else t.float()
             state[name] = t.contiguous()
-        return state
+        return assert_no_fp16_tensors(state)
 
     def apply_exported_state(self, state):
         optional_v4 = {
@@ -821,7 +886,16 @@ def cmd_train(args):
                 zmask, _ = box_patch_labels(gt["gt"], gt["width"], gt["height"], r, c)
                 val_pages.append({"rows": r, "cols": c, "feat": feat, "zone_mask": zmask})
 
-    model = PySiglitHead(in_dim=1024, text_in_dim=1536, dim=args.dim, num_heads=args.num_heads, mlp_dim=args.mlp_dim, use_pos_2d=True)
+    model = PySiglitHead(
+        in_dim=1024,
+        text_in_dim=1536,
+        dim=args.dim,
+        num_heads=args.num_heads,
+        mlp_dim=args.mlp_dim,
+        use_pos_2d=True,
+        use_vha=bool(getattr(args, "use_vha_flashmask", False)),
+        vha_delta=float(getattr(args, "vha_delta", 0.15)),
+    )
     if args.init_from and Path(args.init_from).is_file():
         model.apply_exported_state(load_file(args.init_from))
         print(f"Warm-started model weights from {args.init_from}")
@@ -1104,6 +1178,8 @@ def cmd_train(args):
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
+            if model.vha is not None:
+                model.vha.clip_postmix_spectrum_()
             if args.ctx_gate_max >= 0:
                 model.vision_ctx_gate.data.clamp_(-args.ctx_gate_max, args.ctx_gate_max)
 
@@ -1254,6 +1330,9 @@ def main():
     p2.add_argument("--parity-out", default="")
     p2.add_argument("--parity-base-out", default="")
     p2.add_argument("--config-out", default="")
+    p2.add_argument("--use-vha-flashmask", action="store_true")
+    p2.add_argument("--vha-delta", type=float, default=0.15)
+    p2.add_argument("--ipo-phase", type=int, default=0)
     p2.add_argument("--out", nargs="+", required=True)
 
     args = ap.parse_args()
